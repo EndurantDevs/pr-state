@@ -160,6 +160,102 @@ class CoordinationTests(unittest.TestCase):
         with self.assertRaises(module.StateError): self.claim()
         self.assertEqual(records[0].read_text(), "{not valid JSON")
 
+    def test_safe_renew_preserves_plan_priority_and_rejects_invalid_renewals(self):
+        created = self.claim(after=("example/api#124", "example/api#124"), onto="d" * 40, intent="landing")["claim"]
+        self.assertEqual(created["after"], ["example/api#124"])
+        self.assertEqual(created["expires_at"] - created["updated_at"], 300)
+        self.clock.return_value += 120
+        renewed_ctx = module.coordination(self.state, renew="worker-a")
+        self.assertTrue(renewed_ctx["renewed"])
+        renewed = renewed_ctx["claim"]
+        self.assertEqual(renewed["intent"], "landing")
+        self.assertEqual(renewed["after"], ["example/api#124"])
+        self.assertEqual(renewed["onto"], "d" * 40)
+        self.assertEqual(renewed["since"], created["since"])
+        self.assertEqual(renewed["expires_at"], self.clock.return_value + 300)
+        with self.assertRaises(module.StateError) as conflict:
+            module.coordination(self.state, renew="worker-b")
+        self.assertEqual(conflict.exception.code, "CLAIM_CONFLICT")
+        self.assertIn("local:worker-a", str(conflict.exception))
+        self.clock.return_value += 301
+        with self.assertRaises(module.StateError):
+            module.coordination(self.state, renew="worker-a")
+
+    def test_retargeting_resets_landing_priority_and_corrupt_peer_blocks_claim_write(self):
+        first = self.claim(intent="landing")["claim"]
+        self.clock.return_value += 20
+        retargeted = self.claim(self.observation(target="release"), intent="landing")["claim"]
+        self.assertEqual(retargeted["since"], self.clock.return_value)
+        self.assertGreater(retargeted["since"], first["since"])
+        # Corrupt peer prevents committing a replacement claim on PR 123.
+        coord_dir = next((self.root / "coordination").iterdir())
+        corrupt_peer = coord_dir / "124.json"
+        corrupt_peer.write_text("{corrupt")
+        before = (coord_dir / "123.json").read_bytes()
+        self.clock.return_value += 10
+        with self.assertRaises(module.StateError):
+            self.claim(self.observation(target="release"), intent="working")
+        self.assertEqual((coord_dir / "123.json").read_bytes(), before)
+
+    def test_malformed_claim_fields_rejected(self):
+        self.claim()
+        path = next(self.root.rglob("123.json"))
+        valid = path.read_text()
+        for patch_fn in [
+            lambda d: d.update(updated_at=True),
+            lambda d: d.update(since=float("nan")),
+            lambda d: d.update(pr="example/api#999"),
+            lambda d: d.update(pr="other/repo#123"),
+        ]:
+            record = copy.deepcopy(module.json.loads(valid))
+            patch_fn(record)
+            path.write_text(module.json.dumps(record, allow_nan=True))
+            with self.assertRaises(module.StateError):
+                module.coordination(self.state)
+
+    def test_merged_pr_retires_live_claim_clears_ahead_and_prunes_old_claims(self):
+        self.claim(intent="landing")
+        # Stale target shows intent(stale) instead of hiding landing.
+        stale_state = copy.deepcopy(self.state)
+        stale_state["target_tip"] = "f" * 40
+        stale_state["coordination"] = module.coordination(stale_state)
+        self.assertIn("claim=landing(stale)", module.render(stale_state))
+        # Observing MERGED retires the live landing claim so peers are unblocked immediately.
+        merged_state = copy.deepcopy(self.state)
+        merged_state["state"] = "MERGED"
+        merged_state["merge_queue"].update(enabled=True, length=1, entries=[
+            {"pr": 124, "position": 1, "state": "QUEUED", "candidate": None}
+        ])
+        retired = module.coordination(merged_state)
+        self.assertTrue(retired["claim"]["expired"])
+        self.assertEqual(retired["ahead"], [])
+        self.assertEqual(module.coordination(self.observation(number=124))["ahead"], [])
+        with self.assertRaises(module.StateError):
+            self.claim(merged_state)
+        # Valid claims expired beyond CLAIM_RETENTION are pruned during coordination reads.
+        self.clock.return_value += module.CLAIM_RETENTION + 10
+        module.coordination(self.observation(number=124))
+        self.assertFalse(list(self.root.rglob("123.json")))
+
+    def test_incomplete_queue_reports_unknown_predecessors(self):
+        state = self.observation(number=102)
+        state["merge_queue"].update(
+            enabled=True, position=102, length=150, entries_complete=False,
+            entries=[{"pr": i, "position": i, "state": "QUEUED", "candidate": None} for i in range(1, 101)],
+        )
+        result = module.coordination(state)
+        self.assertFalse(result["ahead_complete"])
+        self.assertEqual(result["unknown_queue_predecessors"], 1)
+        self.assertIn("+1unknown", module.render(dict(state, coordination=result)))
+        outside = self.observation(number=200)
+        outside["merge_queue"].update(
+            enabled=True, position=None, length=150, entries_complete=False,
+            entries=[{"pr": i, "position": i, "state": "QUEUED", "candidate": None} for i in range(1, 101)],
+        )
+        outside_result = module.coordination(outside)
+        self.assertFalse(outside_result["ahead_complete"])
+        self.assertEqual(outside_result["unknown_queue_predecessors"], 50)
+
 
 if __name__ == "__main__":
     unittest.main()

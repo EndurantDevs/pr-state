@@ -80,6 +80,16 @@ class InstallTests(unittest.TestCase):
         expected = hashlib.sha256((ROOT / "pr_state.py").read_bytes()).hexdigest()
         self.assertEqual((ROOT / "pr_state.py.sha256").read_text(), expected + "  pr_state.py\n")
 
+    def test_symlinked_bindir_creates_working_relative_launcher(self):
+        real_bin = Path(self.scratch.name) / "real-bin"
+        real_bin.mkdir()
+        self.prefix.mkdir(parents=True)
+        (self.prefix / "bin").symlink_to(real_bin)
+        self.install()
+        launcher = self.prefix / "bin" / "pr-state"
+        self.assertTrue(launcher.is_symlink())
+        self.assertEqual(subprocess.check_output([sys.executable, str(launcher)], text=True).strip(), "fixture-one")
+
 
 if __name__ == "__main__":
     unittest.main()

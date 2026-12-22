@@ -27,22 +27,52 @@ Replace `OWNER/REPO` and `123` with your repository and PR number:
 ```sh
 pr-state OWNER/REPO 123
 pr-state OWNER/REPO 123 --json
+pr-state OWNER/REPO 123 --json --compact
 pr-state OWNER/REPO 123 --wait --timeout 50 --json
+pr-state OWNER/REPO 123 --wait --settled --since TOKEN --timeout 50 --json
 pr-state OWNER/REPO 123 --fresh
 ```
 
-One line reports the head branch/SHA, recorded base, current target branch/tip, check counts, review
-decision, merge state, and observation age. `--json` returns the same information
-as one JSON object. `--wait` stays silent until the observation changes or the
-timeout expires; JSON includes `changed: true` or `changed: false`.
+One line reports the head branch/SHA, recorded base, current target branch/tip, check counts,
+required/optional failure counts, review decision, unresolved review threads, merge state, and
+observation age. `--json` returns the same information as one JSON object; `--compact` omits
+verbose queue entry lists and trims peer records while reusing the exact same cached observation.
 `--fresh` fetches now and replaces the shared cached observation.
 
-Where the target branch uses a GitHub merge queue, `merge_queue` reports the PR's
-`position`, `state`, enqueue time, and the temporary `candidate` commit GitHub built for
-it on `candidate_base`, plus the branch's `entries` in queue order (up to 100; `length`
-is the full count). The line shows `queue=POSITION/LENGTH:STATE`, or `queue=-/LENGTH`
-for a PR outside the queue. A candidate is absent until GitHub builds one. Passing PR
-checks do not show that a queue candidate passed.
+### Actionable waiting and resumable tokens
+
+`--wait` stays silent until an actionable state change or the timeout expires. It ignores
+passing-job count ticks, lease-renewal timestamps, unrelated queue entries behind the PR, and
+transient `mergeable: UNKNOWN` flaps, while waking on aggregate CI transitions, new or changed
+failures (including conclusion or required status), the final active check finishing after an
+earlier failure, head/target/review/thread/merge/queue/turn changes, or lost evidence.
+
+Every observation emits an opaque `token`. Pass `--since TOKEN` with `--wait` so changes that
+happen between consecutive waits are reported immediately on the first read. Add `--settled` with
+`--wait` to stay quiet through in-flight `NO_CHECKS`/`PENDING`/`QUEUED`/`RUNNING` transitions until
+checks pass, fail, or another PR field changes. `--wait` returns immediately with
+`wait_result: "terminal"` on already-merged or closed PRs. JSON output includes `changed`,
+`changes` (changed logical groups), and `wait_result` (`"changed"`, `"timeout"`, or `"terminal"`).
+
+### Check diagnostics, review threads, and merge queue
+
+Observations include:
+
+- `check_failures`: structured failure records (`id`, `kind`, `name`, `status`, `conclusion`,
+  `required`, `app`, `url`, Actions `run_id`/`job_id`, timestamps, and `later_attempt` evidence
+  when a cancelled/stale check run has a strictly newer same-app, same-name attempt).
+- `requirements`: observed required/optional counts (`scope: "observed_contexts"`). Zero observed
+  required failures never proves that all required checks have reported or that a PR can merge.
+- `review_threads`: unresolved and outdated-unresolved thread counts with a `complete` flag (first
+  100 threads), plus raw `review_decision`, `id`, `merged_at`, `merge_commit`,
+  `potential_merge_commit`, and `auto_merge`.
+- `merge_queue`: where the target branch uses a GitHub merge queue, reports `position`, `state`,
+  enqueue time, temporary `candidate` commit on `candidate_base`, `candidate_ci`,
+  `candidate_checks`, `candidate_failures`, `last_removal`, and the branch's `entries` in queue
+  order (`entries_complete` indicates whether all `length` entries were returned). The line shows
+  `queue=POSITION/LENGTH:STATE(CANDIDATE_CI)`, `queue=-/LENGTH` outside the queue, and
+  `dequeued=REASON` after a removal. Passing PR checks do not show that a queue candidate passed.
+
 Active `--wait` readers share a 5-second refresh interval. Ordinary reads use a
 30-second cache and also benefit from any watcher's newer response. There are no
 push notifications: a watcher sees a GitHub change within about 5 seconds plus
@@ -57,6 +87,7 @@ that other local workers understand:
 pr-state OWNER/REPO 123 --claim worker-a --contact local:worker-a --json
 pr-state OWNER/REPO 124 --claim worker-b --contact local:worker-b --after OWNER/REPO#123 --onto main --intent waiting --json
 pr-state OWNER/REPO 123 --claim worker-a --contact local:worker-a --intent landing --json
+pr-state OWNER/REPO 123 --renew worker-a --wait --timeout 50 --json
 pr-state OWNER/REPO 123 --release worker-a --json
 ```
 
@@ -71,23 +102,27 @@ Ordinary reads and waits now include `coordination`:
 - `ahead`: the PRs expected to land on the target branch before this one, each with
   `via`. `queue` entries come from GitHub's merge queue and are ahead of every PR outside
   it. For a PR outside the queue, `claim` entries are live `landing` claims that began
-  earlier. A renewed claim keeps its place; one that lapses or changes intent rejoins at
-  the end. An empty list means nothing known lands first. Only the listed queue entries
-  are counted, so on a queue longer than 100 (`merge_queue.length` exceeds the number of
-  `entries`) the list can be incomplete. It is advice for choosing when
-  to prepare a final head, not a lock: another worker or a direct push can still move
-  the branch.
+  earlier. A renewed claim keeps its place on the same target branch; one that lapses,
+  retargets, or changes intent rejoins at the end. `ahead_complete` and
+  `unknown_queue_predecessors` report when a queue longer than 100 entries omits
+  predecessors. An empty `ahead` with `ahead_complete: true` means nothing known lands
+  first. It is advice for choosing when to prepare a final head, not a lock: another
+  worker or a direct push can still move the branch.
 
 For the observed PR, `expired`, `head_matches`, `target_matches`, and
 `target_tip_matches` identify an old plan. Peer records are declared snapshots;
 their current GitHub heads and dependency merge states have **not** been verified.
 `after` and `onto` record intent, not proof that a rebase is valid or authorized.
 
-Claims last 15 minutes by default. Renew by repeating `--claim` with the complete
-current plan; omitted predecessors are cleared and omitted intent becomes `working`.
+Claims last 15 minutes by default. Use `--renew OWNER` (standalone or with `--wait`) to
+extend an unexpired claim without resetting its intent, dependencies, rebase destination,
+or landing priority. Repeat `--claim` with the complete current plan to replace it;
+omitted predecessors are cleared and omitted intent becomes `working`.
 `--lease` accepts 30–3600 seconds; `landing` is capped at 5 minutes. A different owner
-cannot replace a live claim. Expired claims can be replaced, and the recorded owner
-can release a claim without GitHub access. Reading a PR never claims it automatically.
+cannot replace or renew a live claim. Observing a `MERGED` PR automatically retires its
+live claim so sibling PRs are not blocked behind it. Expired claims can be replaced, and
+the recorded owner can release a claim without GitHub access. Reading a PR never claims it
+automatically.
 
 Records are atomic private files under the same local cache root, separate from
 the HTTP response cache. They are shared by this OS user and host/repository,
@@ -143,15 +178,18 @@ validation.
 
 All check pages are read, with a shared deadline and consistency checks. Missing,
 unknown, incomplete, or changing data is not reported as success. An API, authentication,
-pagination, or local-cache error exits nonzero; JSON mode returns `state: "ERROR"`.
+pagination, or local-cache error exits nonzero; JSON mode returns `state: "ERROR"` along
+with sanitized `error_code`, `retryable`, and optional `retry_after` fields.
 A failed CI check itself is an observation and does not make the command fail.
 
-The cache is private to the local OS user, under `$XDG_CACHE_HOME/pr-state` or
-`~/.cache/pr-state`. GitHub CLI's response keys include authentication, separating
-responses for different credentials. Existing `GH_HOST`, `GH_CONFIG_DIR`, and token
-environment variables are honored. Private repository observations stay in the local
-cache; avoid copying them into public logs. The tool does not edit GitHub PRs,
-dispatch CI, perform rebases, or merge anything.
+The cache is private to the local OS user, under an absolute `$XDG_CACHE_HOME/pr-state`
+or `~/.cache/pr-state` (empty or relative `XDG_CACHE_HOME` values are ignored). Lock files
+use a fixed set of 256 shards under `locks/`, and expired HTTP cache entries and
+seven-day-expired valid claims are pruned automatically. GitHub CLI's response keys include
+authentication, separating responses for different credentials. Existing `GH_HOST`,
+`GH_CONFIG_DIR`, and token environment variables are honored. Private repository
+observations stay in the local cache; avoid copying them into public logs. The tool does
+not edit GitHub PRs, dispatch CI, perform rebases, or merge anything.
 
 ## Adopt it in a workflow
 
@@ -159,10 +197,11 @@ Installation makes the command available; agents also need persistent instructio
 Add this short rule to your agent's existing instruction file:
 
 ```text
-For routine per-PR observation, use pr-state OWNER/REPO NUMBER --json.
-Wait with --wait --timeout 50. Claim only work you own, using a unique worker ID
-and a usable private contact locator. Read coordination.claim and peers before
-negotiating rebase/landing order; renew the complete plan and release it when done.
+For routine per-PR observation, use pr-state OWNER/REPO NUMBER --json (or --compact).
+Wait with --wait --timeout 50 --since TOKEN (add --settled after a push). Claim only
+work you own, using a unique worker ID and a usable private contact locator. Read
+coordination.claim, peers, and ahead before negotiating rebase/landing order; extend
+active leases with --renew OWNER and release with --release OWNER when done.
 Claims and cached checks never replace live checks, review policy, or authorization.
 ```
 
