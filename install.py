@@ -15,11 +15,13 @@ BASE_URL = "https://raw.githubusercontent.com/EndurantDevs/pr-state/main"
 
 
 def download(url):
+    """Download raw bytes from a URL with a 30-second timeout."""
     with urllib.request.urlopen(url, timeout=30) as response:
         return response.read()
 
 
 def install(prefix, base_url=BASE_URL):
+    """Download, verify, and atomically install pr_state.py and its launcher."""
     source = download(f"{base_url}/pr_state.py")
     manifest = download(f"{base_url}/pr_state.py.sha256").decode("ascii")
     match = re.fullmatch(r"([0-9a-f]{64})  pr_state\.py\n?", manifest)
@@ -49,12 +51,13 @@ def install(prefix, base_url=BASE_URL):
             staged_source.write_bytes(source)
             staged_source.chmod(0o755)
             staged_link = Path(link_stage) / "pr-state"
-            staged_link.symlink_to(os.path.relpath(target, bindir))
+            staged_link.symlink_to(os.path.relpath(target.resolve(), bindir.resolve()))
             os.replace(staged_source, target)
             os.replace(staged_link, launcher)
 
 
 def main():
+    """Install or update pr-state into ~/.local."""
     if sys.version_info < (3, 10):
         print("pr-state requires Python 3.10 or newer", file=sys.stderr)
         return 1
