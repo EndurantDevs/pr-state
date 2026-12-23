@@ -90,6 +90,34 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(launcher.is_symlink())
         self.assertEqual(subprocess.check_output([sys.executable, str(launcher)], text=True).strip(), "fixture-one")
 
+    def test_install_reports_version_transitions_and_up_to_date(self):
+        self.source = b'#!/usr/bin/env python3\nVERSION = "0.1.0"\n'
+        with patch.object(installer, "download", side_effect=self.download):
+            first = installer.install(self.prefix)
+        self.assertEqual(first["version"], "0.1.0")
+        self.assertIsNone(first["previous_version"])
+        self.assertTrue(first["updated"])
+        with patch.object(installer, "download", side_effect=self.download):
+            same = installer.install(self.prefix)
+        self.assertEqual(same["version"], "0.1.0")
+        self.assertEqual(same["previous_version"], "0.1.0")
+        self.assertFalse(same["updated"])
+        self.source = b'#!/usr/bin/env python3\nVERSION = "0.2.0"\n'
+        with patch.object(installer, "download", side_effect=self.download):
+            upgraded = installer.install(self.prefix)
+        self.assertEqual(upgraded["previous_version"], "0.1.0")
+        self.assertEqual(upgraded["version"], "0.2.0")
+        self.assertTrue(upgraded["updated"])
+        # An unreadable prior managed source still allows atomic replacement.
+        target = self.prefix / "share" / "pr-state" / "pr_state.py"
+        target.chmod(0o000)
+        self.addCleanup(lambda: target.exists() and target.chmod(0o755))
+        with patch.object(installer, "download", side_effect=self.download):
+            repaired = installer.install(self.prefix)
+        self.assertEqual(repaired["version"], "0.2.0")
+        self.assertIsNone(repaired["previous_version"])
+        self.assertTrue(repaired["updated"])
+
 
 if __name__ == "__main__":
     unittest.main()

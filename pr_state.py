@@ -20,6 +20,7 @@ import tempfile
 import time
 
 
+VERSION = "0.2.0"
 TTL = 30
 WATCH_TTL = 5
 PRUNE_INTERVAL = 3600
@@ -111,6 +112,14 @@ class StateError(Exception):
         self.code = code
         self.retryable = bool(retryable)
         self.retry_after = retry_after
+
+
+def source_sha256():
+    """Return the SHA-256 hex digest of this script file, or None if unavailable."""
+    try:
+        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def is_strict_int(value):
@@ -584,6 +593,7 @@ def normalize(data, observed, slug, *, expected_number=None):
             "id": pr.get("id"),
             "pr": f"{slug}#{pr['number']}",
             "url": pr["url"],
+            "tool_version": VERSION,
             "head": pr["headRefOid"],
             "recorded_base": pr.get("baseRefOid"),
             "head_branch": pr.get("headRefName"),
@@ -1423,11 +1433,13 @@ def render(state):
 def main():
     """Parse CLI arguments, execute observation/coordination/wait, and emit output."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repository", metavar="OWNER/REPO")
-    parser.add_argument("number", type=int)
+    parser.add_argument("repository", metavar="OWNER/REPO", nargs="?")
+    parser.add_argument("number", type=int, nargs="?")
+    parser.add_argument("-V", "--version", action="store_true",
+                        help="Print the installed pr-state version and source checksum and exit")
     parser.add_argument("--wait", action="store_true",
                         help="Wait silently for an actionable state change, sharing 5-second refreshes")
-    parser.add_argument("--timeout", type=float, default=50,
+    parser.add_argument("--timeout", type=float, default=None,
                         help="Maximum total seconds with --wait, including initial fetch (default: 50)")
     parser.add_argument("--since", metavar="TOKEN",
                         help="With --wait, compare against a previous observation token so changes between waits are never missed")
@@ -1451,7 +1463,25 @@ def main():
                         help="Claim lifetime, 30-3600 seconds (default: 900; landing capped at 300)")
     args = parser.parse_args()
 
-    if not REPO_RE.fullmatch(args.repository) or args.number <= 0:
+    if args.version:
+        if any((args.repository is not None, args.number is not None, args.wait,
+                args.timeout is not None, args.since is not None, args.settled, args.fresh,
+                args.compact, args.claim is not None, args.renew is not None,
+                args.release is not None, args.contact is not None, bool(args.after),
+                args.onto is not None, args.intent is not None, args.lease is not None)):
+            parser.error("--version can only be combined with --json")
+        digest = source_sha256()
+        if args.json:
+            print(json.dumps({"name": "pr-state", "version": VERSION, "sha256": digest},
+                             separators=(",", ":"), ensure_ascii=True))
+        else:
+            suffix = f" ({digest[:12]})" if digest else ""
+            print(f"pr-state {VERSION}{suffix}")
+        return 0
+
+    if args.timeout is None:
+        args.timeout = 50
+    if not args.repository or args.number is None or not REPO_RE.fullmatch(args.repository) or args.number <= 0:
         parser.error("Expected OWNER/REPO and a positive PR number")
     if not 0 < args.timeout <= 3600:
         parser.error("--timeout must be greater than 0 and at most 3600 seconds")
