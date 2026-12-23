@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify and publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Verify tag matches VERSION and checksum
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, re
+          tag = os.environ["TAG_NAME"]
+          source = pathlib.Path("pr_state.py").read_bytes()
+          match = re.search(rb'^VERSION\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)"', source, re.MULTILINE)
+          assert match, "VERSION constant not found in pr_state.py"
+          expected_tag = "v" + match.group(1).decode("ascii")
+          assert tag == expected_tag, f"Tag {tag!r} does not match pr_state.py VERSION ({expected_tag!r})"
+          digest = hashlib.sha256(source).hexdigest()
+          manifest = pathlib.Path("pr_state.py.sha256").read_text()
+          assert manifest == f"{digest}  pr_state.py\n", "pr_state.py.sha256 does not match pr_state.py"
+          print(f"Verified {tag} ({digest[:12]})")
+          PY
+      - name: Run tests
+        run: python -m unittest -v
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" \
+            pr_state.py pr_state.py.sha256 install.py \
+            --verify-tag \
+            --title "$TAG_NAME" \
+            --generate-notes

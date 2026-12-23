@@ -1,6 +1,7 @@
 import copy
 import datetime as dt
 import email.utils
+import hashlib
 import importlib.util
 import json
 import os
@@ -762,6 +763,25 @@ os.execv({self.real_gh!r}, [{self.real_gh!r}, *args])
             os.utime(stamp, (old_time, old_time))
         module.maybe_prune_cache(cache_dir)
         self.assertFalse(old_resp.exists())
+
+    def test_version_flag_text_json_and_observation_tool_version(self):
+        expected_sha = hashlib.sha256((ROOT / "pr_state.py").read_bytes()).hexdigest()
+        text = subprocess.run([sys.executable, str(ROOT / "pr_state.py"), "--version"],
+                              env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertEqual(text.stdout.strip(), f"pr-state {module.VERSION} ({expected_sha[:12]})")
+        payload = subprocess.run([sys.executable, str(ROOT / "pr_state.py"), "--version", "--json"],
+                                 env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(payload.returncode, 0, payload.stderr)
+        parsed = json.loads(payload.stdout)
+        self.assertEqual(parsed, {"name": "pr-state", "version": module.VERSION, "sha256": expected_sha})
+        for bad_args in (["example/api", "123", "--version"], ["--version", "--timeout", "5"], ["--version", "--claim", ""]):
+            bad = subprocess.run([sys.executable, str(ROOT / "pr_state.py"), *bad_args],
+                                 env=self.env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(bad.returncode, 2, bad_args)
+        self.assertEqual(self.server.requests, 0)
+        state = self.call()
+        self.assertEqual(state["tool_version"], module.VERSION)
 
 
 if __name__ == "__main__":

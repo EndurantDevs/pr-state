@@ -10,9 +10,17 @@ Requires macOS or Linux, Python 3.10+, and [GitHub CLI](https://cli.github.com/)
 It reuses your existing `gh` authentication. If you have not signed in, run `gh auth login` once.
 No repository configuration is needed.
 
-The same command updates an existing installation. It verifies the downloaded source
-against the repository's SHA-256 manifest, then atomically replaces the managed source
-and launcher. This checksum detects mismatched downloads; it does not independently
+The same command updates an existing installation and prints the installed version
+and short SHA-256 digest. It verifies the downloaded source against the repository's
+SHA-256 manifest, then atomically replaces the managed source and launcher. Check the
+currently installed version at any time with:
+
+```sh
+pr-state --version
+pr-state --version --json
+```
+
+This checksum detects mismatched downloads; it does not independently
 authenticate the publisher. Review [install.py](install.py) before running it if preferred.
 
 Files go in `~/.local/share/pr-state/` with a launcher at `~/.local/bin/pr-state`.
@@ -235,10 +243,12 @@ client's real cache. They do not need a GitHub token or a live repository. Cover
 includes concurrent readers, credential separation, forced refresh, pagination races,
 timeouts, error states, and installer updates that preserve unrelated files.
 
-After changing `pr_state.py`, refresh its checksum before running the tests:
+After changing `pr_state.py`, bump `VERSION` when shipping a release and refresh its checksum before running the tests:
 
 ```sh
 python3 -c 'import hashlib, pathlib; p = pathlib.Path("pr_state.py"); pathlib.Path("pr_state.py.sha256").write_text(hashlib.sha256(p.read_bytes()).hexdigest() + "  pr_state.py\n")'
 ```
+
+Pushing a `vX.Y.Z` tag matching `VERSION` on `main` triggers the release workflow, which verifies the tag and checksum, runs the test suite, and publishes a GitHub Release with `pr_state.py`, `pr_state.py.sha256`, and `install.py`.
 
 MIT licensed. See [LICENSE](LICENSE).
