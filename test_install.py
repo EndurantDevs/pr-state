@@ -91,7 +91,17 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output([sys.executable, str(launcher)], text=True).strip(), "fixture-one")
 
     def test_install_reports_version_transitions_and_up_to_date(self):
-        self.source = b'#!/usr/bin/env python3\nVERSION = "0.1.0"\n'
+        def versioned_script(ver):
+            return (
+                "#!/usr/bin/env python3\n"
+                "import hashlib, json, pathlib, sys\n"
+                f'VERSION = "{ver}"\n'
+                'if "--version" in sys.argv:\n'
+                '    d = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()\n'
+                '    print(json.dumps({"name": "pr-state", "version": VERSION, "sha256": d}))\n'
+            ).encode()
+
+        self.source = versioned_script("0.1.0")
         with patch.object(installer, "download", side_effect=self.download):
             first = installer.install(self.prefix)
         self.assertEqual(first["version"], "0.1.0")
@@ -102,14 +112,27 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(same["version"], "0.1.0")
         self.assertEqual(same["previous_version"], "0.1.0")
         self.assertFalse(same["updated"])
-        self.source = b'#!/usr/bin/env python3\nVERSION = "0.2.0"\n'
+        self.source = versioned_script("0.2.0")
         with patch.object(installer, "download", side_effect=self.download):
             upgraded = installer.install(self.prefix)
         self.assertEqual(upgraded["previous_version"], "0.1.0")
         self.assertEqual(upgraded["version"], "0.2.0")
         self.assertTrue(upgraded["updated"])
-        # An unreadable prior managed source still allows atomic replacement.
+        self.assertTrue((self.prefix / "share" / "pr-state" / "pr_state.py.prev").exists())
+        # --sha256 mismatch and broken self-check preserve the existing installation.
         target = self.prefix / "share" / "pr-state" / "pr_state.py"
+        before = target.read_bytes()
+        with patch.object(installer, "download", side_effect=self.download):
+            with self.assertRaisesRegex(ValueError, "--sha256"):
+                installer.install(self.prefix, expected_sha256="0" * 64)
+        self.assertEqual(target.read_bytes(), before)
+        self.source = b'#!/usr/bin/env python3\nVERSION = "0.3.0"\nraise SystemExit(1)\n'
+        with patch.object(installer, "download", side_effect=self.download):
+            with self.assertRaisesRegex(ValueError, "self-check"):
+                installer.install(self.prefix)
+        self.assertEqual(target.read_bytes(), before)
+        # An unreadable prior managed source still allows atomic replacement.
+        self.source = versioned_script("0.2.0")
         target.chmod(0o000)
         self.addCleanup(lambda: target.exists() and target.chmod(0o755))
         with patch.object(installer, "download", side_effect=self.download):
@@ -117,6 +140,19 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(repaired["version"], "0.2.0")
         self.assertIsNone(repaired["previous_version"])
         self.assertTrue(repaired["updated"])
+
+    def test_resolve_base_url_and_attestation_verification(self):
+        self.assertIn("/releases/latest/download", installer.resolve_base_url())
+        self.assertTrue(installer.resolve_base_url(version="0.3.0").endswith("/releases/download/v0.3.0"))
+        self.assertTrue(installer.resolve_base_url(ref="main").endswith("/main"))
+        with self.assertRaises(ValueError):
+            installer.resolve_base_url(version="0.3.0", ref="main")
+        with self.assertRaises(ValueError):
+            installer.resolve_base_url(version="../bad")
+        with patch.object(installer.shutil, "which", return_value=None):
+            self.assertEqual(installer.verify_attestation(Path("/tmp/x"), required=False), "skipped_no_gh")
+            with self.assertRaises(ValueError):
+                installer.verify_attestation(Path("/tmp/x"), required=True)
 
 
 if __name__ == "__main__":

@@ -3,25 +3,27 @@
 ## Install or update
 
 ```sh
-python3 -c 'from urllib.request import urlopen; exec(urlopen("https://raw.githubusercontent.com/EndurantDevs/pr-state/main/install.py", timeout=30).read())' && export PATH="$HOME/.local/bin:$PATH"
+python3 -c 'from urllib.request import urlopen; exec(urlopen("https://github.com/EndurantDevs/pr-state/releases/latest/download/install.py", timeout=30).read())' && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Requires macOS or Linux, Python 3.10+, and [GitHub CLI](https://cli.github.com/).
 It reuses your existing `gh` authentication. If you have not signed in, run `gh auth login` once.
 No repository configuration is needed.
 
-The same command updates an existing installation and prints the installed version
-and short SHA-256 digest. It verifies the downloaded source against the repository's
-SHA-256 manifest, then atomically replaces the managed source and launcher. Check the
-currently installed version at any time with:
+The same command updates an existing installation from the latest immutable GitHub Release,
+verifies the downloaded `pr_state.py` against `pr_state.py.sha256`, runs a staged
+`--version --json` self-check, verifies Sigstore build-provenance attestations via
+`gh attestation verify` when `gh` is authenticated, keeps one backup copy (`pr_state.py.prev`),
+and atomically replaces the managed source and launcher. Download `install.py` directly if you
+want flags such as `--version v0.3.0`, `--ref main`, `--sha256 <HEX>`, or `--require-attestation`.
+Check the currently installed version at any time with:
 
 ```sh
 pr-state --version
 pr-state --version --json
 ```
 
-This checksum detects mismatched downloads; it does not independently
-authenticate the publisher. Review [install.py](install.py) before running it if preferred.
+Review [install.py](install.py) before running it if preferred.
 
 Files go in `~/.local/share/pr-state/` with a launcher at `~/.local/bin/pr-state`.
 The command adds that directory to the current shell's `PATH`. To keep it available in
@@ -39,13 +41,26 @@ pr-state OWNER/REPO 123 --json --compact
 pr-state OWNER/REPO 123 --wait --timeout 50 --json
 pr-state OWNER/REPO 123 --wait --settled --since TOKEN --timeout 50 --json
 pr-state OWNER/REPO 123 --fresh
+pr-state OWNER/REPO --commit FULL_SHA --wait --settled --json
+pr-state OWNER/REPO --branch main --json --compact
+pr-state --claims [OWNER/REPO] --json
+pr-state --stats --json
 ```
 
 One line reports the head branch/SHA, recorded base, current target branch/tip, check counts,
 required/optional failure counts, review decision, unresolved review threads, merge state, and
 observation age. `--json` returns the same information as one JSON object; `--compact` omits
-verbose queue entry lists and trims peer records while reusing the exact same cached observation.
-`--fresh` fetches now and replaces the shared cached observation.
+verbose queue entry lists and trims peer/thread details while reusing the exact same cached
+observation. `--fresh` fetches now and replaces the shared cached observation.
+
+- `--commit SHA`: observes an exact commit's status check rollup (for post-merge push/release
+  validation) using the same shared HTTP cache, lock shards, tokens, and `--wait --settled`.
+- `--branch BRANCH`: observes a target branch tip's rollup, merge queue entries, active local
+  claims, landing order, and declared dependency cycles in one bounded query.
+- `--claims [OWNER/REPO]`: lists active local private claims offline (add `--include-expired`
+  to include recently expired records).
+- `--stats [--reset]`: prints (or resets) local private read, wait, wake-group, cache-hit, and
+  error counters without storing repository names or credentials.
 
 ### Actionable waiting and resumable tokens
 
@@ -55,27 +70,29 @@ transient `mergeable: UNKNOWN` flaps, while waking on aggregate CI transitions, 
 failures (including conclusion or required status), the final active check finishing after an
 earlier failure, head/target/review/thread/merge/queue/turn changes, or lost evidence.
 
-Every observation emits an opaque `token`. Pass `--since TOKEN` with `--wait` so changes that
-happen between consecutive waits are reported immediately on the first read. Add `--settled` with
-`--wait` to stay quiet through in-flight `NO_CHECKS`/`PENDING`/`QUEUED`/`RUNNING` transitions until
-checks pass, fail, or another PR field changes. `--wait` returns immediately with
-`wait_result: "terminal"` on already-merged or closed PRs. JSON output includes `changed`,
-`changes` (changed logical groups), and `wait_result` (`"changed"`, `"timeout"`, or `"terminal"`).
+Every observation emits an opaque `token` and `rate_limit` (when returned by GitHub). Pass
+`--since TOKEN` with `--wait` so changes that happen between consecutive waits are reported
+immediately on the first read. Add `--settled` with `--wait` to stay quiet through in-flight
+`NO_CHECKS`/`PENDING`/`QUEUED`/`RUNNING` transitions and back off polling to 15 seconds while
+checks are in flight. `--wait` returns immediately with `wait_result: "terminal"` on
+already-merged or closed PRs. JSON output includes `changed`, `changes` (changed logical groups),
+and `wait_result` (`"changed"`, `"timeout"`, or `"terminal"`).
 
 ### Check diagnostics, review threads, and merge queue
 
 Observations include:
 
-- `check_failures`: structured failure records (`id`, `kind`, `name`, `status`, `conclusion`,
-  `required`, `app`, `url`, Actions `run_id`/`job_id`, timestamps, and `later_attempt` evidence
-  when a cancelled/stale check run has a strictly newer same-app, same-name attempt).
+- `check_failures`: structured failure records (`id`, `kind`, `name`, `title`, `status`,
+  `conclusion`, `required`, `app`, `url`, Actions `run_id`/`job_id`, timestamps, and
+  `later_attempt` evidence when a cancelled/stale check run has a strictly newer same-app,
+  same-name attempt). Untrusted external text (`title`, `description`) is sanitized and truncated.
 - `requirements`: observed required/optional counts (`scope: "observed_contexts"`). Zero observed
   required failures never proves that all required checks have reported or that a PR can merge.
-- `review_threads`: unresolved and outdated-unresolved thread counts with a `complete` flag (first
-  100 threads), plus raw `review_decision`, `id`, `merged_at`, `merge_commit`,
-  `potential_merge_commit`, and `auto_merge`.
+- `review_threads`: unresolved and outdated-unresolved thread counts, bounded `unresolved_items`
+  (`id`, `path`, `line`, `outdated`, `url`), and a `complete` flag (first 100 threads), plus raw
+  `review_decision`, `id`, `merged_at`, `merge_commit`, `potential_merge_commit`, and `auto_merge`.
 - `merge_queue`: where the target branch uses a GitHub merge queue, reports `position`, `state`,
-  enqueue time, temporary `candidate` commit on `candidate_base`, `candidate_ci`,
+  enqueue time, temporary `candidate` commit on `candidate_base`, paginated `candidate_ci`,
   `candidate_checks`, `candidate_failures`, `last_removal`, and the branch's `entries` in queue
   order (`entries_complete` indicates whether all `length` entries were returned). The line shows
   `queue=POSITION/LENGTH:STATE(CANDIDATE_CI)`, `queue=-/LENGTH` outside the queue, and

@@ -256,6 +256,32 @@ class CoordinationTests(unittest.TestCase):
         self.assertFalse(outside_result["ahead_complete"])
         self.assertEqual(outside_result["unknown_queue_predecessors"], 50)
 
+    def test_renew_retires_merged_claim_and_rejects_retarget_and_lists_claims_offline(self):
+        self.claim(intent="landing")
+        # Renewing after a target branch change must fail instead of extending stale priority.
+        retargeted = self.observation(target="release")
+        with self.assertRaises(module.StateError) as err:
+            module.coordination(retargeted, renew="worker-a")
+        self.assertEqual(err.exception.code, "CLAIM_INVALID")
+        # Offline --claims lists active claims without touching GitHub.
+        with patch.object(module, "observe", side_effect=AssertionError("offline")):
+            listed = module.list_claims("example/api")
+        self.assertEqual(len(listed["claims"]), 1)
+        self.assertEqual(listed["claims"][0]["pr"], "example/api#123")
+        # Renewing an already-merged PR retires the live claim instead of raising CLAIM_INVALID.
+        merged = copy.deepcopy(self.state)
+        merged["state"] = "MERGED"
+        retired = module.coordination(merged, renew="worker-a")
+        self.assertTrue(retired["retired"])
+        self.assertFalse(retired["renewed"])
+        self.assertTrue(retired["claim"]["expired"])
+        self.assertEqual(module.list_claims("example/api")["claims"], [])
+        # Dependency cycle detection on branch coordination.
+        self.claim(self.observation(number=201), owner="w1", after=("example/api#202",))
+        self.claim(self.observation(number=202), owner="w2", after=("example/api#201",))
+        branch_coord = module.branch_coordination("example/api", "dev", [], True)
+        self.assertTrue(branch_coord["dependency_cycles"])
+
 
 if __name__ == "__main__":
     unittest.main()
