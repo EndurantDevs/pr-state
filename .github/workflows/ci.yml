@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
@@ -36,3 +38,76 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: gh --version
       - run: python -m unittest -v
+
+  quality:
+    name: Lint, hygiene, and installer smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Check docstrings and syntax
+        run: |
+          python - <<'PY'
+          import ast, pathlib
+          for name in ("pr_state.py", "install.py"):
+              tree = ast.parse(pathlib.Path(name).read_text())
+              missing = [n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and not ast.get_docstring(n)]
+              assert not missing, f"{name} missing docstrings: {missing}"
+          print("Docstrings verified.")
+          PY
+      - name: Run ruff lint
+        run: |
+          python -m pip install --quiet ruff==0.14.10
+          ruff check --select E9,F,B,W6 pr_state.py install.py test_pr_state.py test_coordination.py test_install.py
+      - name: Installer end-to-end smoke test
+        run: |
+          python - <<'PY'
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          import json, os, pathlib, subprocess, sys, tempfile, threading
+          class Quiet(SimpleHTTPRequestHandler):
+              def log_message(self, *args): pass
+          server = ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+          thread = threading.Thread(target=server.serve_forever, daemon=True)
+          thread.start()
+          try:
+              with tempfile.TemporaryDirectory() as tmp:
+                  prefix = pathlib.Path(tmp) / "prefix"
+                  import install
+                  info = install.install(prefix, base_url=f"http://127.0.0.1:{server.server_port}")
+                  launcher = prefix / "bin" / "pr-state"
+                  out = subprocess.check_output([str(launcher), "--version", "--json"], text=True)
+                  parsed = json.loads(out)
+                  assert parsed["version"] == info["version"]
+                  assert parsed["sha256"] == info["sha256"]
+                  print(f"Installer smoke passed: {parsed['version']} ({parsed['sha256'][:12]})")
+          finally:
+              server.shutdown()
+              server.server_close()
+              thread.join()
+          PY
+
+  schema-canary:
+    name: Live GraphQL schema canary
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Verify live PR, commit, and branch queries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python ./pr_state.py "${GITHUB_REPOSITORY}" 4 --fresh --json --compact >/dev/null
+          python ./pr_state.py "${GITHUB_REPOSITORY}" --branch main --fresh --json --compact >/dev/null
+          python ./pr_state.py "${GITHUB_REPOSITORY}" --commit "${GITHUB_SHA}" --fresh --json >/dev/null
+          echo "Live schema canary passed."

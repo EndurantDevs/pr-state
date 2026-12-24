@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only shared PR observations and private local coordination using GitHub CLI's HTTP cache."""
+"""Read-only shared PR, commit, and branch observations with private local coordination."""
 
 import argparse
 from contextlib import contextmanager
@@ -18,24 +18,31 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 TTL = 30
 WATCH_TTL = 5
+SETTLED_WATCH_TTL = 15
 PRUNE_INTERVAL = 3600
 RESPONSE_RETENTION = 3600
 CLAIM_RETENTION = 7 * 86400
 LEGACY_LOCK_RETENTION = 7 * 86400
 STALE_TIMEOUT_GRACE = 15
+MAX_TEXT_LEN = 240
+MAX_UNRESOLVED_ITEMS = 25
 TOKEN_VERSION = "v1"
 FINGERPRINT_GROUPS = ("head", "target", "ci", "review", "merge", "queue", "turn", "claim")
 PR_REF_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-ACTIONS_URL_RE = re.compile(r"/actions/runs/([0-9]+)(?:/job/([0-9]+))?")
+COMMIT_RE = re.compile(r"[0-9a-fA-F]{7,40}")
+BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]{1,255}")
+ACTIONS_PATH_RE = re.compile(r"^/([^/]+/[^/]+)/actions/runs/([0-9]+)(?:/job/([0-9]+))?(?:/|$)")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 ALLOWED_GRAPHQL_ERROR_TYPES = {
-    "NOT_FOUND": ("PR_UNAVAILABLE", "Pull request or repository was not found", False),
-    "FORBIDDEN": ("ACCESS_DENIED", "GitHub denied access to the pull request", False),
+    "NOT_FOUND": ("PR_UNAVAILABLE", "Pull request, commit, branch, or repository was not found", False),
+    "FORBIDDEN": ("ACCESS_DENIED", "GitHub denied access to the requested resource", False),
     "INSUFFICIENT_SCOPES": ("ACCESS_DENIED", "GitHub token lacks required scopes", False),
     "RATE_LIMITED": ("RATE_LIMITED", "GitHub API rate limit reached", True),
     "SERVICE_UNAVAILABLE": ("HTTP_ERROR", "GitHub API is temporarily unavailable", True),
@@ -43,7 +50,7 @@ ALLOWED_GRAPHQL_ERROR_TYPES = {
 IN_FLIGHT_CI_STATES = {"NO_CHECKS", "CHECKS_PENDING", "CHECKS_QUEUED", "CHECKS_RUNNING"}
 TERMINAL_PR_STATES = {"MERGED", "CLOSED"}
 
-QUERY = """query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+QUERY = """query($owner: String!, $repo: String!, $number: Int!, $cursor: String, $candCursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       id number url state isDraft headRefOid headRefName baseRefOid baseRefName
@@ -59,11 +66,11 @@ QUERY = """query($owner: String!, $repo: String!, $number: Int!, $cursor: String
           oid
           statusCheckRollup {
             state
-            contexts(first: 100) {
-              totalCount pageInfo { hasNextPage }
+            contexts(first: 100, after: $candCursor) {
+              totalCount pageInfo { hasNextPage endCursor }
               nodes {
                 __typename
-                ... on CheckRun { id databaseId name status conclusion detailsUrl startedAt completedAt checkSuite { createdAt app { slug } } }
+                ... on CheckRun { id databaseId name title status conclusion detailsUrl startedAt completedAt checkSuite { createdAt app { slug } } }
                 ... on StatusContext { id context state targetUrl description createdAt }
               }
             }
@@ -81,7 +88,7 @@ QUERY = """query($owner: String!, $repo: String!, $number: Int!, $cursor: String
       }
       reviewThreads(first: 100) {
         totalCount pageInfo { hasNextPage }
-        nodes { isResolved isOutdated }
+        nodes { id isResolved isOutdated path line comments(first: 1) { nodes { url } } }
       }
       baseRef { target { oid } }
       commits(last: 1) { nodes { commit {
@@ -92,12 +99,65 @@ QUERY = """query($owner: String!, $repo: String!, $number: Int!, $cursor: String
             totalCount pageInfo { hasNextPage endCursor }
             nodes {
               __typename
-              ... on CheckRun { id databaseId name status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $number) checkSuite { createdAt app { slug } } }
+              ... on CheckRun { id databaseId name title status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $number) checkSuite { createdAt app { slug } } }
               ... on StatusContext { id context state targetUrl description createdAt isRequired(pullRequestNumber: $number) }
             }
           }
         }
       } } }
+    }
+  }
+}"""
+
+COMMIT_QUERY = """query($owner: String!, $repo: String!, $oid: GitObjectID!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    object(oid: $oid) {
+      __typename
+      ... on Commit {
+        oid url committedDate
+        statusCheckRollup {
+          state
+          contexts(first: 100, after: $cursor) {
+            totalCount pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on CheckRun { id databaseId name title status conclusion detailsUrl startedAt completedAt checkSuite { createdAt app { slug } } }
+              ... on StatusContext { id context state targetUrl description createdAt }
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+BRANCH_QUERY = """query($owner: String!, $repo: String!, $branch: String!, $ref: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    ref(qualifiedName: $ref) {
+      name
+      target {
+        __typename
+        ... on Commit {
+          oid url committedDate
+          statusCheckRollup {
+            state
+            contexts(first: 100, after: $cursor) {
+              totalCount pageInfo { hasNextPage endCursor }
+              nodes {
+                __typename
+                ... on CheckRun { id databaseId name title status conclusion detailsUrl startedAt completedAt checkSuite { createdAt app { slug } } }
+                ... on StatusContext { id context state targetUrl description createdAt }
+              }
+            }
+          }
+        }
+      }
+    }
+    mergeQueue(branch: $branch) {
+      entries(first: 100) {
+        totalCount pageInfo { hasNextPage }
+        nodes { position state pullRequest { number } headCommit { oid } }
+      }
     }
   }
 }"""
@@ -130,6 +190,19 @@ def is_strict_int(value):
 def is_finite_number(value):
     """Return True only for finite int/float values that are not booleans."""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def sanitize_text(value, *, limit=MAX_TEXT_LEN):
+    """Strip control characters and bound untrusted external text for safe output."""
+    if not isinstance(value, str):
+        return None
+    cleaned = CONTROL_CHARS_RE.sub(" ", value).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return None
+    if len(cleaned) > limit:
+        return cleaned[: max(0, limit - 3)].rstrip() + "..."
+    return cleaned
 
 
 def private_directory(path):
@@ -171,6 +244,22 @@ def parse_retry_after(headers):
     return None
 
 
+def parse_rate_limit(headers):
+    """Extract remaining GraphQL rate-limit metadata from HTTP headers when present."""
+    if not headers:
+        return None
+    remaining = headers.get("X-RateLimit-Remaining")
+    reset = headers.get("X-RateLimit-Reset")
+    if remaining is None and reset is None:
+        return None
+    result = {}
+    if remaining is not None and remaining.strip().isdigit():
+        result["remaining"] = int(remaining.strip())
+    if reset is not None and reset.strip().isdigit():
+        result["reset_at"] = int(reset.strip())
+    return result or None
+
+
 def split_http_response(raw):
     """Strip any interim 1xx or proxy CONNECT header blocks and return (status, headers, body)."""
     rest = raw
@@ -202,9 +291,9 @@ def classify_http_error(status, headers):
         return StateError("GitHub API rate limit reached", code="RATE_LIMITED",
                           retryable=True, retry_after=retry_after)
     if status == 403:
-        return StateError("GitHub denied access to the pull request", code="ACCESS_DENIED")
+        return StateError("GitHub denied access to the requested resource", code="ACCESS_DENIED")
     if status == 404:
-        return StateError("Pull request or repository was not found", code="PR_UNAVAILABLE")
+        return StateError("Pull request, commit, branch, or repository was not found", code="PR_UNAVAILABLE")
     if status >= 500:
         return StateError(f"GitHub returned HTTP {status}; no fresh state is available",
                           code="HTTP_ERROR", retryable=True, retry_after=retry_after)
@@ -226,8 +315,8 @@ def classify_graphql_errors(errors, headers=None):
     return StateError("GitHub GraphQL returned errors; no fresh state is available", code="GRAPHQL_ERROR")
 
 
-def parse_response(raw):
-    """Parse an HTTP response from `gh api --include` into (data, observed_timestamp)."""
+def parse_response_with_meta(raw):
+    """Parse an HTTP response from `gh api --include` into (data, observed_timestamp, rate_limit)."""
     status, headers, body = split_http_response(raw)
     if status is None:
         raise StateError("GitHub returned an invalid HTTP response", code="INVALID_RESPONSE")
@@ -250,17 +339,31 @@ def parse_response(raw):
             observed = date.timestamp()
     except (TypeError, ValueError, OverflowError):
         pass
+    return data, observed, parse_rate_limit(headers)
+
+
+def parse_response(raw):
+    """Parse an HTTP response from `gh api --include` into (data, observed_timestamp)."""
+    data, observed, _ = parse_response_with_meta(raw)
     return data, observed
 
 
-def parse_actions_ids(url):
-    """Extract (run_id, job_id) integers from a GitHub Actions URL, or (None, None)."""
+def parse_actions_ids(url, *, host=None, slug=None):
+    """Extract (run_id, job_id) integers from a verified GitHub Actions URL, or (None, None)."""
     if not isinstance(url, str):
         return None, None
-    match = ACTIONS_URL_RE.search(url)
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        return None, None
+    expected_host = (host or os.environ.get("GH_HOST") or "github.com").lower()
+    if parsed.hostname.lower() != expected_host:
+        return None, None
+    match = ACTIONS_PATH_RE.match(parsed.path)
     if not match:
         return None, None
-    return int(match.group(1)), (int(match.group(2)) if match.group(2) else None)
+    if slug is not None and match.group(1).lower() != slug.lower():
+        return None, None
+    return int(match.group(2)), (int(match.group(3)) if match.group(3) else None)
 
 
 def check_page(data, expected_number=None):
@@ -305,7 +408,30 @@ def check_page(data, expected_number=None):
                          code="PR_UNAVAILABLE" if isinstance(error, KeyError) and str(error) == "'pullRequest'" else "INVALID_RESPONSE") from error
 
 
-def evaluate_rollup(rollup, *, head_matches=True):
+def check_commit_object(commit):
+    """Validate a GraphQL Commit object and return (commit, rollup, contexts)."""
+    if not isinstance(commit, dict) or not isinstance(commit.get("oid"), str) or not commit["oid"]:
+        raise StateError("Commit unavailable or GitHub returned incomplete commit data", code="PR_UNAVAILABLE")
+    if "statusCheckRollup" not in commit:
+        raise StateError("GitHub returned incomplete commit rollup data", code="INVALID_RESPONSE")
+    rollup = commit["statusCheckRollup"]
+    if rollup is None:
+        return commit, None, None
+    if not isinstance(rollup, dict):
+        raise StateError("GitHub returned invalid commit rollup", code="INVALID_RESPONSE")
+    contexts = rollup.get("contexts")
+    if not isinstance(contexts, dict):
+        raise StateError("GitHub returned invalid commit check contexts", code="INVALID_RESPONSE")
+    total = contexts.get("totalCount")
+    page_info = contexts.get("pageInfo")
+    nodes = contexts.get("nodes")
+    if (not is_strict_int(total) or total < 0 or not isinstance(page_info, dict)
+            or not isinstance(page_info.get("hasNextPage"), bool) or not isinstance(nodes, list)):
+        raise StateError("GitHub returned invalid commit check pagination metadata", code="INVALID_RESPONSE")
+    return commit, rollup, contexts
+
+
+def evaluate_rollup(rollup, *, head_matches=True, slug=None, host=None, strict_ids=False):
     """Normalize a statusCheckRollup object into counts, CI state, structured failures, and requirements."""
     counts = dict(passed=0, neutral=0, skipped=0, failed=0, queued=0, running=0, pending=0, unknown=0)
     requirements = {
@@ -333,12 +459,25 @@ def evaluate_rollup(rollup, *, head_matches=True):
     check_failures = []
     latest_by_app_name = {}
     parsed_runs = []
+    seen_ids = set()
 
     for item in nodes:
         if not isinstance(item, dict):
             counts["unknown"] += 1
             requirements["unknown"] += 1
             continue
+        identity = item.get("id")
+        if strict_ids:
+            if not isinstance(identity, str) or not identity or identity in seen_ids:
+                incomplete = True
+                counts["unknown"] += 1
+                requirements["unknown"] += 1
+                continue
+            seen_ids.add(identity)
+        elif isinstance(identity, str) and identity:
+            if identity in seen_ids:
+                incomplete = True
+            seen_ids.add(identity)
         typename = item.get("__typename")
         required = item.get("isRequired")
         if not isinstance(required, bool):
@@ -348,6 +487,7 @@ def evaluate_rollup(rollup, *, head_matches=True):
             status = item.get("status")
             conclusion = item.get("conclusion")
             url = item.get("detailsUrl")
+            title = sanitize_text(item.get("title"))
             suite = item.get("checkSuite") if isinstance(item.get("checkSuite"), dict) else {}
             app = (suite.get("app") or {}).get("slug") if isinstance(suite.get("app"), dict) else None
             suite_created = suite.get("createdAt") if isinstance(suite.get("createdAt"), str) else None
@@ -369,9 +509,9 @@ def evaluate_rollup(rollup, *, head_matches=True):
                 prev = latest_by_app_name.get(key)
                 if prev is None or rank > prev[0]:
                     latest_by_app_name[key] = (rank, {
-                        "id": item.get("id"), "status": status, "conclusion": conclusion, "url": url,
+                        "id": identity, "status": status, "conclusion": conclusion, "url": url,
                     })
-            entry_meta = (app, name, order_ts, db_id, item, status, conclusion, url, required, started_at, completed_at)
+            entry_meta = (app, name, order_ts, db_id, item, status, conclusion, url, required, started_at, completed_at, title)
         elif typename == "StatusContext":
             name = item.get("context") or "unnamed status"
             status = item.get("state")
@@ -379,7 +519,7 @@ def evaluate_rollup(rollup, *, head_matches=True):
             url = item.get("targetUrl")
             bucket = {"SUCCESS": "passed", "FAILURE": "failed", "ERROR": "failed",
                       "PENDING": "pending", "EXPECTED": "pending"}.get(status, "unknown")
-            entry_meta = (None, name, "", 0, item, status, conclusion, url, required, item.get("createdAt"), None)
+            entry_meta = (None, name, "", 0, item, status, conclusion, url, required, item.get("createdAt"), None, None)
         else:
             name, bucket = "unknown context", "unknown"
             entry_meta = None
@@ -410,8 +550,8 @@ def evaluate_rollup(rollup, *, head_matches=True):
             failures.append(name)
             parsed_runs.append(entry_meta)
 
-    for app, name, order_ts, db_id, item, status, conclusion, url, required, started_at, completed_at in parsed_runs:
-        run_id, job_id = parse_actions_ids(url)
+    for app, name, order_ts, db_id, item, status, conclusion, url, required, started_at, completed_at, title in parsed_runs:
+        run_id, job_id = parse_actions_ids(url, host=host, slug=slug)
         later_attempt = None
         if item.get("__typename") == "CheckRun" and conclusion in {"CANCELLED", "STALE"} and app and order_ts:
             latest = latest_by_app_name.get((app, name))
@@ -432,8 +572,12 @@ def evaluate_rollup(rollup, *, head_matches=True):
             "completed_at": completed_at,
             "later_attempt": later_attempt,
         }
-        if item.get("__typename") == "StatusContext" and item.get("description"):
-            failure_record["description"] = item.get("description")
+        if title:
+            failure_record["title"] = title
+        if item.get("__typename") == "StatusContext":
+            description = sanitize_text(item.get("description"))
+            if description:
+                failure_record["description"] = description
         check_failures.append(failure_record)
 
     incomplete = bool(incomplete or counts["unknown"])
@@ -457,16 +601,20 @@ def evaluate_rollup(rollup, *, head_matches=True):
     return ci, counts, failures, check_failures, requirements, incomplete
 
 
-def merge_queue(pr):
-    """Normalize the target branch's merge queue, candidate checks, and latest removal event."""
+def parse_queue_entries(queue_obj, *, enabled=True):
+    """Normalize a GitHub mergeQueue object into (entries, total, entries_complete)."""
     def oid(entry, key):
         """Extract a nested commit OID string if present."""
         return (entry.get(key) or {}).get("oid") if isinstance(entry.get(key), dict) else None
 
-    own = pr.get("mergeQueueEntry") if isinstance(pr.get("mergeQueueEntry"), dict) else {}
-    listed_container = pr.get("mergeQueue") if isinstance(pr.get("mergeQueue"), dict) else {}
-    listed = listed_container.get("entries") if isinstance(listed_container.get("entries"), dict) else {}
-    raw_nodes = listed.get("nodes") or []
+    if not isinstance(queue_obj, dict) or not isinstance(queue_obj.get("entries"), dict):
+        return [], 0, not enabled
+    listed = queue_obj["entries"]
+    raw_nodes = listed.get("nodes")
+    if raw_nodes is None:
+        return [], 0, False
+    if not isinstance(raw_nodes, list):
+        raise StateError("GitHub returned invalid merge queue entries", code="INVALID_RESPONSE")
     entries = []
     seen_prs = set()
     seen_positions = set()
@@ -501,6 +649,18 @@ def merge_queue(pr):
     page_info = listed.get("pageInfo") if isinstance(listed.get("pageInfo"), dict) else {}
     if page_info.get("hasNextPage") or len(entries) != total:
         entries_complete = False
+    return entries, total, entries_complete
+
+
+def merge_queue(pr, *, slug=None, host=None):
+    """Normalize the target branch's merge queue, candidate checks, and latest removal event."""
+    def oid(entry, key):
+        """Extract a nested commit OID string if present."""
+        return (entry.get(key) or {}).get("oid") if isinstance(entry.get(key), dict) else None
+
+    enabled = bool(pr.get("isMergeQueueEnabled"))
+    own = pr.get("mergeQueueEntry") if isinstance(pr.get("mergeQueueEntry"), dict) else {}
+    entries, total, entries_complete = parse_queue_entries(pr.get("mergeQueue"), enabled=enabled)
     if pr.get("isInMergeQueue") is True and not own:
         entries_complete = False
 
@@ -512,7 +672,7 @@ def merge_queue(pr):
     candidate_incomplete = False
     if candidate_head and "statusCheckRollup" in candidate_head:
         cand_ci, cand_counts, _, cand_failures, _, cand_incomplete = evaluate_rollup(
-            candidate_head.get("statusCheckRollup"), head_matches=True)
+            candidate_head.get("statusCheckRollup"), head_matches=True, slug=slug, host=host, strict_ids=True)
         candidate_ci = cand_ci
         candidate_checks = cand_counts
         candidate_failures = cand_failures
@@ -530,7 +690,7 @@ def merge_queue(pr):
             }
 
     return {
-        "enabled": bool(pr.get("isMergeQueueEnabled")),
+        "enabled": enabled,
         "position": own.get("position"),
         "state": own.get("state"),
         "candidate": candidate_oid,
@@ -548,43 +708,56 @@ def merge_queue(pr):
 
 
 def parse_review_threads(pr):
-    """Normalize pullRequest.reviewThreads into unresolved counts and completeness, or None if absent."""
+    """Normalize pullRequest.reviewThreads into unresolved counts, items, and completeness."""
     if "reviewThreads" not in pr:
         return None
     threads = pr.get("reviewThreads")
     if not isinstance(threads, dict):
-        return {"total": 0, "unresolved": 0, "outdated_unresolved": 0, "complete": False}
+        return {"total": 0, "unresolved": 0, "outdated_unresolved": 0, "complete": False, "unresolved_items": []}
     total = threads.get("totalCount")
     nodes = threads.get("nodes")
     page_info = threads.get("pageInfo") if isinstance(threads.get("pageInfo"), dict) else {}
     if not is_strict_int(total) or total < 0 or not isinstance(nodes, list):
-        return {"total": 0, "unresolved": 0, "outdated_unresolved": 0, "complete": False}
+        return {"total": 0, "unresolved": 0, "outdated_unresolved": 0, "complete": False, "unresolved_items": []}
     unresolved = 0
     outdated_unresolved = 0
+    unresolved_items = []
     complete = not bool(page_info.get("hasNextPage")) and len(nodes) == total
-    for node in nodes:
+    for idx, node in enumerate(nodes):
         if not isinstance(node, dict) or not isinstance(node.get("isResolved"), bool):
             complete = False
             continue
         if not node["isResolved"]:
             unresolved += 1
-            if node.get("isOutdated") is True:
+            outdated = node.get("isOutdated") is True
+            if outdated:
                 outdated_unresolved += 1
+            comments = (node.get("comments") or {}).get("nodes") if isinstance(node.get("comments"), dict) else []
+            first_url = comments[0].get("url") if comments and isinstance(comments[0], dict) else None
+            unresolved_items.append({
+                "id": node.get("id") or f"idx:{idx}",
+                "path": sanitize_text(node.get("path"), limit=180),
+                "line": node.get("line") if is_strict_int(node.get("line")) else None,
+                "outdated": outdated,
+                "url": first_url,
+            })
+    unresolved_items.sort(key=lambda item: (item["path"] or "", item["line"] or 0, item["id"]))
     return {
         "total": total,
         "unresolved": unresolved,
         "outdated_unresolved": outdated_unresolved,
         "complete": complete,
+        "unresolved_items": unresolved_items[:MAX_UNRESOLVED_ITEMS],
     }
 
 
-def normalize(data, observed, slug, *, expected_number=None):
+def normalize(data, observed, slug, *, expected_number=None, rate_limit=None, host=None):
     """Normalize a verified GraphQL PR response into the public pr-state dictionary."""
     try:
         pr, commit, rollup, _ = check_page(data, expected_number=expected_number)
         head_matches = commit["oid"] == pr["headRefOid"]
         ci, counts, failures, check_failures, requirements, incomplete = evaluate_rollup(
-            rollup, head_matches=head_matches)
+            rollup, head_matches=head_matches, slug=slug, host=host)
         raw_review = pr.get("reviewDecision")
         merge_commit = pr.get("mergeCommit") if isinstance(pr.get("mergeCommit"), dict) else {}
         potential_merge = pr.get("potentialMergeCommit") if isinstance(pr.get("potentialMergeCommit"), dict) else {}
@@ -608,7 +781,7 @@ def normalize(data, observed, slug, *, expected_number=None):
             "auto_merge": auto_merge.get("mergeMethod"),
             "mergeable": pr.get("mergeable"),
             "merge_state": pr.get("mergeStateStatus"),
-            "merge_queue": merge_queue(pr),
+            "merge_queue": merge_queue(pr, slug=slug, host=host),
             "review": raw_review or "UNKNOWN",
             "review_decision": raw_review,
             "review_threads": parse_review_threads(pr),
@@ -619,11 +792,82 @@ def normalize(data, observed, slug, *, expected_number=None):
             "requirements": requirements,
             "incomplete": bool(incomplete),
             "observed_at": observed,
+            "rate_limit": rate_limit,
         }
     except StateError:
         raise
     except (KeyError, IndexError, TypeError, AttributeError) as error:
         raise StateError("PR unavailable or GitHub returned incomplete PR data", code="INVALID_RESPONSE") from error
+
+
+def normalize_commit(data, observed, slug, *, rate_limit=None, host=None):
+    """Normalize a verified GraphQL commit response into a commit observation dictionary."""
+    try:
+        commit_obj = data["data"]["repository"]["object"]
+    except (KeyError, TypeError) as error:
+        raise StateError("Commit unavailable or GitHub returned incomplete data", code="PR_UNAVAILABLE") from error
+    if not isinstance(commit_obj, dict) or commit_obj.get("__typename") not in {None, "Commit"}:
+        raise StateError("Requested object is not a commit or was not found", code="PR_UNAVAILABLE")
+    commit, rollup, _ = check_commit_object(commit_obj)
+    ci, counts, failures, check_failures, requirements, incomplete = evaluate_rollup(
+        rollup, head_matches=True, slug=slug, host=host, strict_ids=True)
+    return {
+        "kind": "commit",
+        "repository": slug,
+        "commit": commit["oid"],
+        "url": commit.get("url"),
+        "committed_at": commit.get("committedDate"),
+        "tool_version": VERSION,
+        "ci": ci,
+        "checks": counts,
+        "failed_checks": failures,
+        "check_failures": check_failures,
+        "requirements": requirements,
+        "incomplete": bool(incomplete),
+        "observed_at": observed,
+        "rate_limit": rate_limit,
+    }
+
+
+def normalize_branch(data, observed, slug, branch, *, rate_limit=None, host=None):
+    """Normalize a verified GraphQL branch response into a branch observation dictionary."""
+    try:
+        repo_obj = data["data"]["repository"]
+        ref_obj = repo_obj["ref"]
+        commit_obj = ref_obj["target"]
+    except (KeyError, TypeError) as error:
+        raise StateError("Branch unavailable or GitHub returned incomplete data", code="PR_UNAVAILABLE") from error
+    if not isinstance(ref_obj, dict) or not isinstance(commit_obj, dict):
+        raise StateError("Branch was not found", code="PR_UNAVAILABLE")
+    commit, rollup, _ = check_commit_object(commit_obj)
+    ci, counts, failures, check_failures, requirements, incomplete = evaluate_rollup(
+        rollup, head_matches=True, slug=slug, host=host, strict_ids=True)
+    mq_obj = repo_obj.get("mergeQueue")
+    mq_enabled = isinstance(mq_obj, dict)
+    entries, total, entries_complete = parse_queue_entries(mq_obj, enabled=mq_enabled)
+    return {
+        "kind": "branch",
+        "repository": slug,
+        "branch": ref_obj.get("name") or branch,
+        "tip": commit["oid"],
+        "url": commit.get("url"),
+        "committed_at": commit.get("committedDate"),
+        "tool_version": VERSION,
+        "ci": ci,
+        "checks": counts,
+        "failed_checks": failures,
+        "check_failures": check_failures,
+        "requirements": requirements,
+        "incomplete": bool(incomplete),
+        "merge_queue": {
+            "enabled": mq_enabled,
+            "length": total,
+            "entries": entries,
+            "entries_complete": entries_complete,
+        },
+        "observed_at": observed,
+        "rate_limit": rate_limit,
+    }
 
 
 def maybe_prune_cache(root, now=None):
@@ -648,7 +892,7 @@ def maybe_prune_cache(root, now=None):
     if response_root.is_dir() and not response_root.is_symlink():
         cutoff = now - RESPONSE_RETENTION
         dirs = []
-        for dirpath, dirnames, filenames in os.walk(response_root, topdown=False, followlinks=False):
+        for dirpath, _, filenames in os.walk(response_root, topdown=False, followlinks=False):
             current = Path(dirpath)
             for name in filenames:
                 path = current / name
@@ -685,8 +929,72 @@ def maybe_prune_cache(root, now=None):
             pass
 
 
+def default_stats(now=None):
+    """Return a clean initial local telemetry counter structure."""
+    return {
+        "since": time.time() if now is None else now,
+        "ordinary_reads": 0,
+        "commit_reads": 0,
+        "branch_reads": 0,
+        "wait_calls": 0,
+        "wait_results": {"changed": 0, "timeout": 0, "terminal": 0},
+        "wake_groups": {},
+        "cache_hits": 0,
+        "live_fetches": 0,
+        "pagination_race_heals": 0,
+        "errors_by_code": {},
+    }
+
+
+def update_stats(mutator):
+    """Best-effort atomic update to private local usage counters without storing repo names."""
+    try:
+        root = cache_root()
+        lock_fd = os.open(root / ".stats.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            stats_path = root / "stats.json"
+            data = default_stats()
+            if stats_path.exists() and not stats_path.is_symlink():
+                try:
+                    loaded = json.loads(stats_path.read_text())
+                    if isinstance(loaded, dict):
+                        data.update(loaded)
+                except (OSError, ValueError):
+                    pass
+            mutator(data)
+            atomic_write_json(root, stats_path, data)
+    except (StateError, OSError):
+        pass
+
+
+def read_stats(*, reset=False):
+    """Read (and optionally reset) local private usage counters."""
+    root = cache_root()
+    lock_fd = os.open(root / ".stats.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stats_path = root / "stats.json"
+        data = default_stats()
+        if stats_path.exists() and not stats_path.is_symlink():
+            try:
+                loaded = json.loads(stats_path.read_text())
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+            except (OSError, ValueError):
+                pass
+        if reset:
+            fresh = default_stats()
+            atomic_write_json(root, stats_path, fresh)
+            return fresh
+        return data
+
+
 def run_gh_page(command, payload, env, remaining):
-    """Execute one `gh api graphql` page call and return (data, observed) or raise StateError."""
+    """Execute one `gh api graphql` page call and return (data, observed, rate_limit) or raise StateError."""
     try:
         result = subprocess.run(command, input=payload, capture_output=True, text=True,
                                 env=env, timeout=remaining)
@@ -714,7 +1022,7 @@ def run_gh_page(command, payload, env, remaining):
             raise StateError("GitHub authentication is required; check gh auth status", code="AUTH_REQUIRED")
         raise StateError(f"GitHub request failed (exit {result.returncode}); no fresh state is available",
                          code="HTTP_ERROR", retryable=True)
-    return parse_response(result.stdout)
+    return parse_response_with_meta(result.stdout)
 
 
 def page_signature(pr, commit, rollup, total):
@@ -723,21 +1031,105 @@ def page_signature(pr, commit, rollup, total):
     own = pr.get("mergeQueueEntry") if isinstance(pr.get("mergeQueueEntry"), dict) else {}
     own_head = (own.get("headCommit") or {}).get("oid") if isinstance(own.get("headCommit"), dict) else None
     own_queue_sig = (bool(pr.get("isMergeQueueEnabled")), own.get("position"), own.get("state"), own_head)
+    threads = parse_review_threads(pr)
+    thread_sig = (threads["total"], threads["unresolved"], threads["outdated_unresolved"], threads["complete"]) if threads else None
     return (
         pr["number"], pr["headRefOid"], commit["oid"],
         pr["baseRefName"], pr.get("baseRefOid"), target_tip,
         pr["state"], pr["isDraft"], pr.get("reviewDecision"),
         pr.get("mergeable"), pr.get("mergeStateStatus"),
-        own_queue_sig, rollup.get("state") if rollup else None, total,
+        own_queue_sig, thread_sig, rollup.get("state") if rollup else None, total,
     )
 
 
+def fetch_candidate_pages(base_command, owner, repo, number, env, deadline, first_data, first_dates,
+                          expected_sig, *, page_fresh, cache_ttl):
+    """Paginate mergeQueueEntry.headCommit.statusCheckRollup.contexts when more than 100 exist."""
+    pr = first_data["data"]["repository"]["pullRequest"]
+    own = pr.get("mergeQueueEntry") if isinstance(pr.get("mergeQueueEntry"), dict) else None
+    cand_head = own.get("headCommit") if isinstance(own, dict) and isinstance(own.get("headCommit"), dict) else None
+    cand_rollup = cand_head.get("statusCheckRollup") if isinstance(cand_head, dict) else None
+    if not isinstance(cand_rollup, dict):
+        return first_dates, None
+    cand_contexts = cand_rollup.get("contexts")
+    if not isinstance(cand_contexts, dict):
+        return first_dates, None
+    page_info = cand_contexts.get("pageInfo") if isinstance(cand_contexts.get("pageInfo"), dict) else {}
+    if not page_info.get("hasNextPage"):
+        return first_dates, None
+    total = cand_contexts.get("totalCount")
+    nodes = cand_contexts.get("nodes")
+    if not is_strict_int(total) or total < 0 or not isinstance(nodes, list):
+        raise StateError("GitHub returned inconsistent candidate check pagination", code="INVALID_RESPONSE")
+    cand_oid = cand_head.get("oid")
+    cand_state = cand_rollup.get("state")
+    all_nodes = list(nodes)
+    seen_ids = set()
+    for item in all_nodes:
+        identity = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(identity, str) or not identity or identity in seen_ids:
+            raise StateError("GitHub returned missing or duplicate candidate check identities", code="INVALID_RESPONSE")
+        seen_ids.add(identity)
+    dates = list(first_dates)
+    seen_cursors = set()
+    cursor = page_info.get("endCursor")
+    last_rate = None
+
+    while True:
+        if (not nodes or len(all_nodes) >= total or not isinstance(cursor, str)
+                or not cursor or cursor in seen_cursors):
+            raise StateError("GitHub returned missing or repeated candidate check cursor", code="INVALID_RESPONSE")
+        seen_cursors.add(cursor)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise StateError("GitHub candidate pagination exceeded the request deadline",
+                             code="REQUEST_TIMEOUT", retryable=True)
+        command = [*base_command, "--cache", "1ns" if page_fresh else f"{cache_ttl}s"]
+        payload = json.dumps({"query": QUERY, "variables": {
+            "owner": owner, "repo": repo, "number": number, "cursor": None, "candCursor": cursor,
+        }}, sort_keys=True)
+        data, observed, last_rate = run_gh_page(command, payload, env, remaining)
+        page_pr, page_commit, page_rollup, page_contexts = check_page(data, expected_number=number)
+        page_total = page_contexts["totalCount"] if page_contexts is not None else None
+        if page_signature(page_pr, page_commit, page_rollup, page_total) != expected_sig:
+            raise StateError("PR head or candidate state changed during pagination; refresh again",
+                             code="PAGINATION_RACE", retryable=True)
+        page_own = page_pr.get("mergeQueueEntry") if isinstance(page_pr.get("mergeQueueEntry"), dict) else {}
+        page_cand = page_own.get("headCommit") if isinstance(page_own.get("headCommit"), dict) else {}
+        page_cand_rollup = page_cand.get("statusCheckRollup") if isinstance(page_cand.get("statusCheckRollup"), dict) else {}
+        page_cand_ctx = page_cand_rollup.get("contexts") if isinstance(page_cand_rollup.get("contexts"), dict) else {}
+        if (page_cand.get("oid") != cand_oid or page_cand_rollup.get("state") != cand_state
+                or page_cand_ctx.get("totalCount") != total):
+            raise StateError("Candidate check state changed during pagination; refresh again",
+                             code="PAGINATION_RACE", retryable=True)
+        nodes = page_cand_ctx.get("nodes") or []
+        for item in nodes:
+            identity = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(identity, str) or not identity or identity in seen_ids:
+                raise StateError("GitHub returned missing or duplicate candidate check identities",
+                                 code="INVALID_RESPONSE")
+            seen_ids.add(identity)
+        all_nodes.extend(nodes)
+        dates.append(observed)
+        if len(all_nodes) > total:
+            raise StateError("GitHub returned inconsistent candidate check pagination", code="INVALID_RESPONSE")
+        pinfo = page_cand_ctx.get("pageInfo") if isinstance(page_cand_ctx.get("pageInfo"), dict) else {}
+        if not pinfo.get("hasNextPage"):
+            if len(all_nodes) != total:
+                raise StateError("GitHub returned incomplete candidate check pagination", code="INVALID_RESPONSE")
+            cand_contexts["nodes"] = all_nodes
+            cand_contexts["pageInfo"] = {"hasNextPage": False}
+            return dates, last_rate
+        cursor = pinfo.get("endCursor")
+
+
 def fetch_pages(base_command, owner, repo, number, env, deadline, *, fresh, cache_ttl):
-    """Fetch and validate all check-context pages under the shared deadline."""
+    """Fetch and validate all PR check-context (and candidate) pages under the shared deadline."""
     first, first_contexts, expected = None, None, None
     cursor = None
     all_nodes, dates, seen_cursors, seen_ids = [], [], set(), set()
     page_fresh = fresh
+    last_rate = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -745,15 +1137,24 @@ def fetch_pages(base_command, owner, repo, number, env, deadline, *, fresh, cach
                              code="REQUEST_TIMEOUT", retryable=True)
         command = [*base_command, "--cache", "1ns" if page_fresh else f"{cache_ttl}s"]
         payload = json.dumps({"query": QUERY, "variables": {
-            "owner": owner, "repo": repo, "number": number, "cursor": cursor,
+            "owner": owner, "repo": repo, "number": number, "cursor": cursor, "candCursor": None,
         }}, sort_keys=True)
-        data, observed = run_gh_page(command, payload, env, remaining)
+        data, observed, rate = run_gh_page(command, payload, env, remaining)
+        if rate is not None:
+            last_rate = rate
         pr, commit, rollup, contexts = check_page(data, expected_number=number)
         if pr["headRefOid"] != commit["oid"]:
             raise StateError("PR head or check state changed during pagination; refresh again",
                              code="PAGINATION_RACE", retryable=True)
         if rollup is None:
-            return data, observed
+            cand_dates, cand_rate = fetch_candidate_pages(
+                base_command, owner, repo, number, env, deadline, data, [observed],
+                page_signature(pr, commit, None, None), page_fresh=page_fresh, cache_ttl=cache_ttl,
+            )
+            if cand_rate is not None:
+                last_rate = cand_rate
+            oldest = min(cand_dates) if all(date is not None for date in cand_dates) else None
+            return data, oldest, last_rate
         total = contexts["totalCount"]
         signature = page_signature(pr, commit, rollup, total)
         if expected is not None and signature != expected:
@@ -770,7 +1171,9 @@ def fetch_pages(base_command, owner, repo, number, env, deadline, *, fresh, cach
             if remaining <= 0:
                 raise StateError("GitHub pagination exceeded the request deadline",
                                  code="REQUEST_TIMEOUT", retryable=True)
-            data, observed = run_gh_page(fresh_cmd, payload, env, remaining)
+            data, observed, rate = run_gh_page(fresh_cmd, payload, env, remaining)
+            if rate is not None:
+                last_rate = rate
             pr, commit, rollup, contexts = check_page(data, expected_number=number)
             if pr["headRefOid"] != commit["oid"] or rollup is None:
                 raise StateError("PR head or check state changed during pagination; refresh again",
@@ -795,8 +1198,14 @@ def fetch_pages(base_command, owner, repo, number, env, deadline, *, fresh, cach
                 raise StateError("GitHub returned incomplete check pagination", code="INVALID_RESPONSE")
             first_contexts["nodes"] = all_nodes
             first_contexts["pageInfo"] = {"hasNextPage": False}
+            dates, cand_rate = fetch_candidate_pages(
+                base_command, owner, repo, number, env, deadline, first, dates,
+                expected, page_fresh=page_fresh, cache_ttl=cache_ttl,
+            )
+            if cand_rate is not None:
+                last_rate = cand_rate
             oldest = min(dates) if all(date is not None for date in dates) else None
-            return first, oldest
+            return first, oldest, last_rate
         next_cursor = page_info.get("endCursor")
         if (not nodes or len(all_nodes) >= total or not isinstance(next_cursor, str)
                 or not next_cursor or next_cursor in seen_cursors):
@@ -805,46 +1214,295 @@ def fetch_pages(base_command, owner, repo, number, env, deadline, *, fresh, cach
         cursor = next_cursor
 
 
-def observe(slug, number, *, fresh=False, timeout=45, cache_ttl=TTL, include_coordination=True):
-    """Observe a pull request through the shared per-shard lock and GitHub CLI HTTP cache."""
-    root = cache_root()
-    response_root = private_directory(root / "responses")
+def fetch_commit_or_branch_pages(base_command, query, variables, extract_commit, env, deadline, *, fresh, cache_ttl):
+    """Fetch and validate all check-context pages for a commit or branch GraphQL query."""
+    first, first_contexts, expected = None, None, None
+    cursor = None
+    all_nodes, dates, seen_cursors, seen_ids = [], [], set(), set()
+    page_fresh = fresh
+    last_rate = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise StateError("GitHub pagination exceeded the request deadline",
+                             code="REQUEST_TIMEOUT", retryable=True)
+        command = [*base_command, "--cache", "1ns" if page_fresh else f"{cache_ttl}s"]
+        payload = json.dumps({"query": query, "variables": dict(variables, cursor=cursor)}, sort_keys=True)
+        data, observed, rate = run_gh_page(command, payload, env, remaining)
+        if rate is not None:
+            last_rate = rate
+        commit, rollup, contexts = check_commit_object(extract_commit(data))
+        if rollup is None:
+            return data, observed, last_rate
+        total = contexts["totalCount"]
+        signature = (commit["oid"], rollup.get("state"), total)
+        if expected is not None and signature != expected:
+            raise StateError("Commit or branch check state changed during pagination; refresh again",
+                             code="PAGINATION_RACE", retryable=True)
+        if first is None:
+            first, first_contexts, expected = data, contexts, signature
+        elif (not page_fresh and dates and dates[0] is not None and observed is not None
+              and dates[0] - observed > 2.0):
+            page_fresh = True
+            fresh_cmd = [*base_command, "--cache", "1ns"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StateError("GitHub pagination exceeded the request deadline",
+                                 code="REQUEST_TIMEOUT", retryable=True)
+            data, observed, rate = run_gh_page(fresh_cmd, payload, env, remaining)
+            if rate is not None:
+                last_rate = rate
+            commit, rollup, contexts = check_commit_object(extract_commit(data))
+            if rollup is None or (commit["oid"], rollup.get("state"), contexts["totalCount"]) != expected:
+                raise StateError("Commit or branch check state changed during pagination; refresh again",
+                                 code="PAGINATION_RACE", retryable=True)
+        nodes = contexts["nodes"]
+        for item in nodes:
+            identity = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(identity, str) or not identity or identity in seen_ids:
+                raise StateError("GitHub returned missing or duplicate check identities", code="INVALID_RESPONSE")
+            seen_ids.add(identity)
+        all_nodes.extend(nodes)
+        dates.append(observed)
+        page_info = contexts["pageInfo"]
+        if len(all_nodes) > total:
+            raise StateError("GitHub returned inconsistent check pagination", code="INVALID_RESPONSE")
+        if not page_info["hasNextPage"]:
+            if len(all_nodes) != total:
+                raise StateError("GitHub returned incomplete check pagination", code="INVALID_RESPONSE")
+            first_contexts["nodes"] = all_nodes
+            first_contexts["pageInfo"] = {"hasNextPage": False}
+            oldest = min(dates) if all(date is not None for date in dates) else None
+            return first, oldest, last_rate
+        next_cursor = page_info.get("endCursor")
+        if (not nodes or len(all_nodes) >= total or not isinstance(next_cursor, str)
+                or not next_cursor or next_cursor in seen_cursors):
+            raise StateError("GitHub returned missing or repeated check cursor", code="INVALID_RESPONSE")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+
+@contextmanager
+def shard_lock(root, key_text, deadline):
+    """Acquire one of 256 permanent lock shards under `root / 'locks'` within `deadline`."""
     locks_root = private_directory(root / "locks")
-    host = os.environ.get("GH_HOST", "github.com")
-    slug = slug.lower()
-    owner, repo = slug.split("/")
-    key = hashlib.sha256(f"{host}/{slug}#{number}".encode()).hexdigest()
-    env = os.environ.copy()
-    env["XDG_CACHE_HOME"] = str(response_root)
-    env["GH_PROMPT_DISABLED"] = "1"
-    # gh keys cached responses by Authorization and request body, keeping profiles separate.
-    base_command = ["gh", "api", "--hostname", host, "graphql", "--include", "--input", "-"]
-    deadline = time.monotonic() + timeout
-    lock_fd = os.open(locks_root / f"{key[:2]}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    digest = hashlib.sha256(key_text.encode()).hexdigest()
+    lock_fd = os.open(locks_root / f"{digest[:2]}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, "a") as lock:
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except BlockingIOError:
+            except BlockingIOError as error:
                 if time.monotonic() >= deadline:
                     raise StateError("Timed out waiting for the shared refresh",
-                                     code="REQUEST_TIMEOUT", retryable=True)
+                                     code="REQUEST_TIMEOUT", retryable=True) from error
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        yield
+
+
+def gh_command_and_env(root):
+    """Build the base `gh api graphql` command, isolated cache env, and active host."""
+    response_root = private_directory(root / "responses")
+    host = os.environ.get("GH_HOST", "github.com")
+    env = os.environ.copy()
+    env["XDG_CACHE_HOME"] = str(response_root)
+    env["GH_PROMPT_DISABLED"] = "1"
+    base_command = ["gh", "api", "--hostname", host, "graphql", "--include", "--input", "-"]
+    return base_command, env, host
+
+
+def record_fetch_stats(observed, *, healed=False, kind="pr"):
+    """Increment local fetch/cache-hit telemetry counters."""
+    is_hit = observed is not None and (time.time() - observed) > 2.0
+    def apply(stats):
+        """Record one completed fetch into the local stats map."""
+        if kind == "commit":
+            stats["commit_reads"] = stats.get("commit_reads", 0) + 1
+        elif kind == "branch":
+            stats["branch_reads"] = stats.get("branch_reads", 0) + 1
+        else:
+            stats["ordinary_reads"] = stats.get("ordinary_reads", 0) + 1
+        if is_hit:
+            stats["cache_hits"] = stats.get("cache_hits", 0) + 1
+        else:
+            stats["live_fetches"] = stats.get("live_fetches", 0) + 1
+        if healed:
+            stats["pagination_race_heals"] = stats.get("pagination_race_heals", 0) + 1
+    update_stats(apply)
+
+
+def observe(slug, number, *, fresh=False, timeout=45, cache_ttl=TTL, include_coordination=True):
+    """Observe a pull request through the shared per-shard lock and GitHub CLI HTTP cache."""
+    root = cache_root()
+    base_command, env, host = gh_command_and_env(root)
+    slug = slug.lower()
+    owner, repo = slug.split("/")
+    deadline = time.monotonic() + timeout
+    healed = False
+    with shard_lock(root, f"{host}/{slug}#{number}", deadline):
         try:
-            first, oldest = fetch_pages(base_command, owner, repo, number, env, deadline,
-                                        fresh=fresh, cache_ttl=cache_ttl)
+            first, oldest, rate = fetch_pages(base_command, owner, repo, number, env, deadline,
+                                              fresh=fresh, cache_ttl=cache_ttl)
         except StateError as error:
-            # Self-heal once with --cache 1ns if a cached read hit a force-push lag or multi-page phase skew.
             if not fresh and error.code == "PAGINATION_RACE" and deadline - time.monotonic() > 0.2:
-                first, oldest = fetch_pages(base_command, owner, repo, number, env, deadline,
-                                            fresh=True, cache_ttl=cache_ttl)
+                first, oldest, rate = fetch_pages(base_command, owner, repo, number, env, deadline,
+                                                  fresh=True, cache_ttl=cache_ttl)
+                healed = True
             else:
                 raise
-        state = normalize(first, oldest, slug, expected_number=number)
+        state = normalize(first, oldest, slug, expected_number=number, rate_limit=rate, host=host)
         if include_coordination:
-            state["coordination"] = coordination(state, timeout=max(0.01, deadline - time.monotonic()))
+            try:
+                state["coordination"] = coordination(state, timeout=max(0.01, deadline - time.monotonic()))
+            except StateError as error:
+                if error.code != "COORDINATION_INVALID":
+                    raise
+                state["coordination"] = {
+                    "claim": None, "peers": [], "ahead": [], "ahead_complete": False,
+                    "unknown_queue_predecessors": 0, "landing_conflict": False,
+                    "error": str(error), "error_code": error.code,
+                }
             state["token"] = make_token(state)
+    record_fetch_stats(oldest, healed=healed, kind="pr")
+    maybe_prune_cache(root)
+    return state
+
+
+def observe_commit(slug, oid, *, fresh=False, timeout=45, cache_ttl=TTL):
+    """Observe an exact commit's status check rollup through the shared lock and HTTP cache."""
+    root = cache_root()
+    base_command, env, host = gh_command_and_env(root)
+    slug = slug.lower()
+    owner, repo = slug.split("/")
+    deadline = time.monotonic() + timeout
+    healed = False
+    variables = {"owner": owner, "repo": repo, "oid": oid}
+    def extract(data):
+        """Extract repository.object from a commit GraphQL response."""
+        return (data.get("data") or {}).get("repository", {}).get("object")
+    with shard_lock(root, f"{host}/{slug}@commit:{oid.lower()}", deadline):
+        try:
+            first, oldest, rate = fetch_commit_or_branch_pages(
+                base_command, COMMIT_QUERY, variables, extract, env, deadline,
+                fresh=fresh, cache_ttl=cache_ttl)
+        except StateError as error:
+            if not fresh and error.code == "PAGINATION_RACE" and deadline - time.monotonic() > 0.2:
+                first, oldest, rate = fetch_commit_or_branch_pages(
+                    base_command, COMMIT_QUERY, variables, extract, env, deadline,
+                    fresh=True, cache_ttl=cache_ttl)
+                healed = True
+            else:
+                raise
+        state = normalize_commit(first, oldest, slug, rate_limit=rate, host=host)
+        state["token"] = make_token(state)
+    record_fetch_stats(oldest, healed=healed, kind="commit")
+    maybe_prune_cache(root)
+    return state
+
+
+def find_dependency_cycles(claims):
+    """Return sorted unique cycle paths among locally declared --after dependencies."""
+    graph = {rec["pr"]: list(rec.get("after") or []) for rec in claims}
+    cycles = []
+    seen_cycles = set()
+    for start in sorted(graph):
+        stack = [(start, [start])]
+        while stack:
+            node, path = stack.pop()
+            for nxt in graph.get(node, ()):
+                if nxt == start:
+                    canonical = tuple(path)
+                    if canonical not in seen_cycles:
+                        seen_cycles.add(canonical)
+                        cycles.append(path + [start])
+                elif nxt in graph and nxt not in path:
+                    stack.append((nxt, path + [nxt]))
+    return cycles
+
+
+def branch_coordination(slug, branch, queue_entries, entries_complete, *, timeout=5):
+    """Summarize live local coordination records targeting `branch` without contacting GitHub."""
+    with coordination_files(slug, timeout) as directory:
+        now = time.time()
+        active = []
+        prunable = []
+        for candidate in sorted(directory.glob("*.json")):
+            record = read_claim(candidate, expected_slug=slug)
+            if not record:
+                continue
+            if record["expires_at"] <= now - CLAIM_RETENTION:
+                prunable.append(candidate)
+            elif record["expires_at"] > now and record["target_branch"] == branch:
+                active.append(record)
+        for stale_path in prunable:
+            try:
+                stale_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    queued = {entry["pr"] for entry in (queue_entries or [])}
+    landing = sorted(
+        [rec for rec in active if rec["intent"] == "landing"],
+        key=lambda rec: (rec["since"], int(rec["pr"].rsplit("#", 1)[1])),
+    )
+    order = [{"pr": f"{slug}#{entry['pr']}", "via": "queue"} for entry in (queue_entries or [])]
+    order += [
+        {"pr": rec["pr"], "via": "claim"} for rec in landing
+        if int(rec["pr"].rsplit("#", 1)[1]) not in queued
+    ]
+    return {
+        "active_claims": active,
+        "landing": [rec["pr"] for rec in landing],
+        "landing_order": order,
+        "order_complete": bool(entries_complete),
+        "landing_conflict": len(landing) > 1,
+        "dependency_cycles": find_dependency_cycles(active),
+    }
+
+
+def observe_branch(slug, branch, *, fresh=False, timeout=45, cache_ttl=TTL):
+    """Observe a branch tip rollup, merge queue, and active local claims through the shared cache."""
+    root = cache_root()
+    base_command, env, host = gh_command_and_env(root)
+    slug = slug.lower()
+    owner, repo = slug.split("/")
+    deadline = time.monotonic() + timeout
+    healed = False
+    variables = {"owner": owner, "repo": repo, "branch": branch, "ref": f"refs/heads/{branch}"}
+    def extract(data):
+        """Extract repository.ref.target from a branch GraphQL response."""
+        ref = (data.get("data") or {}).get("repository", {}).get("ref")
+        return ref.get("target") if isinstance(ref, dict) else None
+    with shard_lock(root, f"{host}/{slug}@branch:{branch}", deadline):
+        try:
+            first, oldest, rate = fetch_commit_or_branch_pages(
+                base_command, BRANCH_QUERY, variables, extract, env, deadline,
+                fresh=fresh, cache_ttl=cache_ttl)
+        except StateError as error:
+            if not fresh and error.code == "PAGINATION_RACE" and deadline - time.monotonic() > 0.2:
+                first, oldest, rate = fetch_commit_or_branch_pages(
+                    base_command, BRANCH_QUERY, variables, extract, env, deadline,
+                    fresh=True, cache_ttl=cache_ttl)
+                healed = True
+            else:
+                raise
+        state = normalize_branch(first, oldest, slug, branch, rate_limit=rate, host=host)
+        mq = state["merge_queue"]
+        try:
+            state["coordination"] = branch_coordination(
+                slug, state["branch"], mq["entries"], mq["entries_complete"],
+                timeout=max(0.01, deadline - time.monotonic()),
+            )
+        except StateError as error:
+            if error.code != "COORDINATION_INVALID":
+                raise
+            state["coordination"] = {
+                "active_claims": [], "landing": [], "landing_order": [], "order_complete": False,
+                "landing_conflict": False, "dependency_cycles": [],
+                "error": str(error), "error_code": error.code,
+            }
+        state["token"] = make_token(state)
+    record_fetch_stats(oldest, healed=healed, kind="branch")
     maybe_prune_cache(root)
     return state
 
@@ -856,6 +1514,31 @@ def failure_identities(failures):
          item.get("conclusion") or "", item.get("required"))
         for item in (failures or [])
     )
+
+
+def state_subject_key(state):
+    """Return the canonical subject string identifying a PR, commit, or branch observation."""
+    if state.get("kind") == "commit":
+        return f"{state['repository']}@commit:{state['commit'].lower()}"
+    if state.get("kind") == "branch":
+        return f"{state['repository']}@branch:{state['branch']}"
+    return state["pr"].lower()
+
+
+def is_settled_in_flight(state):
+    """Return True when a state's checks are purely in-flight with no failures or incomplete evidence."""
+    ci_state = state.get("ci")
+    failures = state.get("check_failures")
+    has_failures = bool(failures if failures is not None else state.get("failed_checks"))
+    if ci_state not in IN_FLIGHT_CI_STATES or has_failures or state.get("incomplete"):
+        return False
+    queue = state.get("merge_queue") or {}
+    if queue.get("position") is not None:
+        cand_ci = queue.get("candidate_ci")
+        if cand_ci is not None and (cand_ci not in IN_FLIGHT_CI_STATES or queue.get("candidate_failures")
+                                    or queue.get("candidate_incomplete")):
+            return False
+    return True
 
 
 def fingerprint_groups(state, *, settled=False):
@@ -883,8 +1566,42 @@ def fingerprint_groups(state, *, settled=False):
             bool(reqs.get("unknown", 0)),
         )
 
+    if state.get("kind") == "commit":
+        return {
+            "head": (state.get("commit"),),
+            "target": None,
+            "ci": (ci_key, bool(state.get("incomplete")), active_checks, failure_key, req_key),
+            "review": None,
+            "merge": (None, None, None),
+            "queue": None,
+            "turn": None,
+            "claim": None,
+        }
+
+    if state.get("kind") == "branch":
+        queue = state.get("merge_queue") or {}
+        context = state.get("coordination") or {}
+        order = tuple((item["pr"], item["via"]) for item in (context.get("landing_order") or []))
+        return {
+            "head": (state.get("tip"),),
+            "target": (state.get("branch"),),
+            "ci": (ci_key, bool(state.get("incomplete")), active_checks, failure_key, req_key),
+            "review": None,
+            "merge": (None, None, None),
+            "queue": (bool(queue.get("enabled")), queue.get("length"), bool(queue.get("entries_complete", True)),
+                      tuple((e["pr"], e["position"], e["state"], e["candidate"]) for e in (queue.get("entries") or []))),
+            "turn": (order, bool(context.get("order_complete", True))),
+            "claim": (tuple(context.get("landing") or []), bool(context.get("landing_conflict")),
+                      context.get("error_code")),
+        }
+
     threads = state.get("review_threads")
-    threads_key = (threads.get("unresolved"), threads.get("complete")) if isinstance(threads, dict) else None
+    if isinstance(threads, dict):
+        items_sig = tuple((item["id"], bool(item.get("outdated"))) for item in (threads.get("unresolved_items") or []))
+        threads_key = (threads.get("unresolved"), threads.get("outdated_unresolved"),
+                       threads.get("complete"), items_sig)
+    else:
+        threads_key = None
 
     queue = state.get("merge_queue") or {}
     cand_checks = queue.get("candidate_checks") or {}
@@ -919,7 +1636,7 @@ def fingerprint_groups(state, *, settled=False):
                   queue.get("candidate"), queue.get("candidate_base"),
                   cand_ci_key, cand_active, cand_failures, bool(queue.get("candidate_incomplete")), removal_key),
         "turn": (ahead, bool(context.get("ahead_complete", True)), context.get("unknown_queue_predecessors", 0)),
-        "claim": (claim_key, bool(context.get("landing_conflict"))),
+        "claim": (claim_key, bool(context.get("landing_conflict")), context.get("error_code")),
     }
 
 
@@ -931,9 +1648,14 @@ def group_hashes(groups):
     }
 
 
+def subject_token_tag(subject):
+    """Return an 8-character tag identifying a PR, commit, or branch inside a token."""
+    return hashlib.sha256(subject.lower().encode()).hexdigest()[:8]
+
+
 def pr_token_tag(slug, number):
     """Return an 8-character tag identifying a PR inside an observation token."""
-    return hashlib.sha256(f"{slug.lower()}#{int(number)}".encode()).hexdigest()[:8]
+    return subject_token_tag(f"{slug.lower()}#{int(number)}")
 
 
 def suppress_unknown_merge(baseline_merge, current_merge):
@@ -947,31 +1669,35 @@ def suppress_unknown_merge(baseline_merge, current_merge):
     )
 
 
-def format_token(slug, number, hashes, merge_tuple, *, settled=False):
+def format_token_for_subject(subject, hashes, merge_tuple, *, settled=False):
     """Serialize group hashes and effective merge components into an opaque comparison token."""
     version = f"{TOKEN_VERSION}s" if settled else TOKEN_VERSION
     merge_part = ",".join("-" if value is None else str(value) for value in merge_tuple)
-    return (f"{version}:{pr_token_tag(slug, int(number))}:"
+    return (f"{version}:{subject_token_tag(subject)}:"
             f"{'.'.join(hashes[name] for name in FINGERPRINT_GROUPS)}:{merge_part}")
+
+
+def format_token(slug, number, hashes, merge_tuple, *, settled=False):
+    """Serialize PR group hashes and effective merge components into an opaque comparison token."""
+    return format_token_for_subject(f"{slug.lower()}#{int(number)}", hashes, merge_tuple, settled=settled)
 
 
 def make_token(state, *, settled=False):
     """Build an opaque resumable comparison token for --wait --since."""
-    slug, number = state["pr"].rsplit("#", 1)
     groups = fingerprint_groups(state, settled=settled)
-    return format_token(slug, int(number), group_hashes(groups), groups["merge"], settled=settled)
+    return format_token_for_subject(state_subject_key(state), group_hashes(groups), groups["merge"], settled=settled)
 
 
-def parse_token(token, slug, number, *, settled=False):
-    """Parse and validate a --since token, returning (hashes, merge_tuple) or None on mode/version change."""
+def parse_token_for_subject(token, subject, *, settled=False):
+    """Parse and validate a --since token against `subject`, returning (hashes, merge_tuple) or None."""
     parts = token.split(":")
     if len(parts) not in {3, 4}:
         raise StateError("Invalid --since token format", code="INVALID_TOKEN")
     version, tag, digest_part = parts[:3]
     if not re.fullmatch(r"v[0-9]+s?", version):
         raise StateError("Invalid --since token version", code="INVALID_TOKEN")
-    if tag != pr_token_tag(slug, number):
-        raise StateError("The --since token belongs to a different pull request", code="INVALID_TOKEN")
+    if tag != subject_token_tag(subject):
+        raise StateError("The --since token belongs to a different resource", code="INVALID_TOKEN")
     expected_version = f"{TOKEN_VERSION}s" if settled else TOKEN_VERSION
     if version != expected_version:
         return None
@@ -984,7 +1710,12 @@ def parse_token(token, slug, number, *, settled=False):
         if len(merge_fields) != 3 or any(not re.fullmatch(r"[A-Za-z0-9_-]+", item) for item in merge_fields):
             raise StateError("Invalid --since token merge state", code="INVALID_TOKEN")
         merge_tuple = tuple(None if item == "-" else item for item in merge_fields)
-    return dict(zip(FINGERPRINT_GROUPS, digests)), merge_tuple
+    return dict(zip(FINGERPRINT_GROUPS, digests, strict=True)), merge_tuple
+
+
+def parse_token(token, slug, number, *, settled=False):
+    """Parse and validate a PR --since token, returning (hashes, merge_tuple) or None on mode/version change."""
+    return parse_token_for_subject(token, f"{slug.lower()}#{int(number)}", settled=settled)
 
 
 def diff_group_hashes(previous, current):
@@ -995,7 +1726,7 @@ def diff_group_hashes(previous, current):
 
 
 def fingerprint(state, *, settled=False):
-    """Return the actionable fingerprint mapping for a PR state observation."""
+    """Return the actionable fingerprint mapping for an observation."""
     return fingerprint_groups(state, settled=settled)
 
 
@@ -1013,16 +1744,16 @@ def coordination_files(slug, timeout=5):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except BlockingIOError:
+            except BlockingIOError as error:
                 if time.monotonic() >= deadline:
                     raise StateError("Timed out reading private coordination records",
-                                     code="REQUEST_TIMEOUT", retryable=True)
+                                     code="REQUEST_TIMEOUT", retryable=True) from error
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
         yield directory
 
 
 def atomic_write_json(directory, path, record):
-    """Atomically write a private JSON claim file inside the locked coordination directory."""
+    """Atomically write a private JSON file inside a private directory."""
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".claim-", delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -1096,6 +1827,7 @@ def coordination(state, *, claim=None, renew=None, contact=None, after=(), onto=
 
         proposed = None
         renewed = False
+        retired = False
         if claim is not None:
             if state.get("state") == "MERGED":
                 raise StateError("Cannot claim an already-merged pull request", code="CLAIM_INVALID")
@@ -1111,7 +1843,6 @@ def coordination(state, *, claim=None, renew=None, contact=None, after=(), onto=
             if any(not isinstance(state.get(key), str) or not state[key]
                    for key in ("head", "target_branch", "recorded_base", "target_tip")):
                 raise StateError("PR branch identity is incomplete; cannot register a plan", code="CLAIM_INVALID")
-            # Keep landing priority only while the same owner renews the same intent on the same target branch.
             same_turn = (own and own["expires_at"] > now and own["owner"] == claim
                          and own["intent"] == intent and own["target_branch"] == state["target_branch"])
             since = own["since"] if same_turn else now
@@ -1123,9 +1854,12 @@ def coordination(state, *, claim=None, renew=None, contact=None, after=(), onto=
                 "after": deduped_after, "intent": intent, "updated_at": now, "since": since,
                 "expires_at": now + min(effective_lease, 300 if intent == "landing" else 3600),
             }
+        elif state.get("state") == "MERGED":
+            # Always retire a live claim once the PR is observed as irreversibly merged, even on --renew.
+            if own and own["expires_at"] > now:
+                proposed = dict(own, expires_at=min(own["expires_at"], now))
+                retired = True
         elif renew is not None:
-            if state.get("state") == "MERGED":
-                raise StateError("Cannot renew a claim on an already-merged pull request", code="CLAIM_INVALID")
             if own is None:
                 raise StateError("Cannot renew: PR is not claimed", code="CLAIM_INVALID")
             if own["owner"] != renew:
@@ -1135,6 +1869,9 @@ def coordination(state, *, claim=None, renew=None, contact=None, after=(), onto=
             if own["expires_at"] <= now:
                 raise StateError("Cannot renew an expired claim; register a fresh plan with --claim",
                                  code="CLAIM_INVALID")
+            if own["target_branch"] != state["target_branch"]:
+                raise StateError("Cannot renew after target branch changed; register the new plan with --claim",
+                                 code="CLAIM_INVALID")
             prior_duration = max(30, min(3600, int(round(own["expires_at"] - own["updated_at"]))))
             effective_lease = prior_duration if lease is None else lease
             if not is_strict_int(effective_lease) or not 30 <= effective_lease <= 3600:
@@ -1142,9 +1879,6 @@ def coordination(state, *, claim=None, renew=None, contact=None, after=(), onto=
             cap = 300 if own["intent"] == "landing" else 3600
             proposed = dict(own, updated_at=now, expires_at=now + min(effective_lease, cap))
             renewed = True
-        elif state.get("state") == "MERGED" and own and own["expires_at"] > now:
-            # Automatically retire a live claim once the PR is observed as irreversibly merged.
-            proposed = dict(own, expires_at=min(own["expires_at"], now))
 
         # Write only after all peer records have been validated so errors never leave partial mutations.
         if proposed is not None:
@@ -1205,7 +1939,46 @@ def coordination(state, *, claim=None, renew=None, contact=None, after=(), onto=
         }
         if renew is not None:
             result["renewed"] = renewed
+        if retired:
+            result["retired"] = True
         return result
+
+
+def list_claims(slug=None, *, include_expired=False):
+    """List private local coordination claims offline across one repo or all cached repos."""
+    root = private_directory(cache_root() / "coordination")
+    now = time.time()
+    host = os.environ.get("GH_HOST", "github.com")
+    if slug is not None:
+        key = hashlib.sha256(f"{host}/{slug.lower()}".encode()).hexdigest()
+        directories = [root / key] if (root / key).is_dir() else []
+    else:
+        directories = sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink())
+    claims = []
+    errors = []
+    for directory in directories:
+        lock_fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for candidate in sorted(directory.glob("*.json")):
+                try:
+                    record = read_claim(candidate, expected_slug=slug)
+                except StateError as error:
+                    errors.append({"file": candidate.name, "error": str(error)})
+                    continue
+                if not record:
+                    continue
+                if record["expires_at"] <= now - CLAIM_RETENTION:
+                    try:
+                        candidate.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                expired = record["expires_at"] <= now
+                if not expired or include_expired:
+                    claims.append(dict(record, expired=expired))
+    claims.sort(key=lambda rec: (rec["pr"], rec["target_branch"]))
+    return {"claims": claims, "errors": errors, "observed_at": now}
 
 
 def release_claim(slug, number, owner):
@@ -1221,9 +1994,23 @@ def release_claim(slug, number, owner):
         return True
 
 
-def wait_for_change(slug, number, initial, timeout, *, settled=False, since_state=None):
-    """Wait silently for an actionable change or deadline, pacing polls with monotonic time."""
+def record_wait_stats(wait_result, changes):
+    """Increment local wait-outcome and wake-group telemetry counters."""
+    def apply(stats):
+        """Record one completed wait call into local stats."""
+        stats["wait_calls"] = stats.get("wait_calls", 0) + 1
+        results = stats.setdefault("wait_results", {"changed": 0, "timeout": 0, "terminal": 0})
+        results[wait_result] = results.get(wait_result, 0) + 1
+        groups = stats.setdefault("wake_groups", {})
+        for name in (changes or ()):
+            groups[name] = groups.get(name, 0) + 1
+    update_stats(apply)
+
+
+def wait_for_target(fetch_once, initial, timeout, *, settled=False, since_state=None, record_telemetry=True):
+    """Wait silently for an actionable change on a PR, commit, or branch observation."""
     deadline = time.monotonic() + timeout
+    subject = state_subject_key(initial)
     state = initial
     initial_groups = fingerprint_groups(initial, settled=settled)
     effective_merge = initial_groups["merge"]
@@ -1239,17 +2026,21 @@ def wait_for_change(slug, number, initial, timeout, *, settled=False, since_stat
         effective_hashes = group_hashes(effective_groups)
         changes = diff_group_hashes(prev_hashes, effective_hashes)
         if changes:
-            state["token"] = format_token(slug, number, effective_hashes, effective_merge, settled=settled)
+            state["token"] = format_token_for_subject(subject, effective_hashes, effective_merge, settled=settled)
             state["changes"] = changes
             state["wait_result"] = "changed"
+            if record_telemetry:
+                record_wait_stats("changed", changes)
             return state, True
     else:
         effective_hashes = group_hashes(effective_groups)
 
     if state.get("state") in TERMINAL_PR_STATES:
-        state["token"] = format_token(slug, number, effective_hashes, effective_merge, settled=settled)
+        state["token"] = format_token_for_subject(subject, effective_hashes, effective_merge, settled=settled)
         state["changes"] = []
         state["wait_result"] = "terminal"
+        if record_telemetry:
+            record_wait_stats("terminal", [])
         return state, False
 
     last_ok_mono = time.monotonic()
@@ -1263,18 +2054,19 @@ def wait_for_change(slug, number, initial, timeout, *, settled=False, since_stat
 
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
+        poll_ttl = SETTLED_WATCH_TTL if (settled and is_settled_in_flight(state)) else WATCH_TTL
         if polls == 0:
             if state.get("observed_at") is not None:
                 age = max(0.0, time.time() - state["observed_at"])
-                if age >= WATCH_TTL:
+                if age >= poll_ttl:
                     delay = min(0.25, remaining)
                 else:
-                    delay = min(WATCH_TTL + 0.25, max(0.25, WATCH_TTL - age + 0.25), remaining)
+                    delay = min(poll_ttl + 0.25, max(0.25, poll_ttl - age + 0.25), remaining)
             else:
-                delay = min(WATCH_TTL, remaining)
+                delay = min(poll_ttl, remaining)
         else:
             since_poll = time.monotonic() - last_poll_mono
-            target_gap = 1.0 if force_fresh_next else WATCH_TTL
+            target_gap = 1.0 if force_fresh_next else poll_ttl
             delay = min(max(0.0, target_gap - since_poll), remaining)
         if delay > 0:
             time.sleep(delay)
@@ -1284,8 +2076,7 @@ def wait_for_change(slug, number, initial, timeout, *, settled=False, since_stat
         polls += 1
         last_poll_mono = time.monotonic()
         try:
-            candidate = observe(slug, number, fresh=force_fresh_next,
-                                timeout=max(0.01, remaining), cache_ttl=WATCH_TTL)
+            candidate = fetch_once(fresh=force_fresh_next, timeout=max(0.01, remaining), cache_ttl=poll_ttl)
             force_fresh_next = False
             last_error = None
         except StateError as error:
@@ -1315,30 +2106,54 @@ def wait_for_change(slug, number, initial, timeout, *, settled=False, since_stat
 
         changes = diff_group_hashes(baseline_hashes, effective_hashes)
         if changes:
-            state["token"] = format_token(slug, number, effective_hashes, effective_merge, settled=settled)
+            state["token"] = format_token_for_subject(subject, effective_hashes, effective_merge, settled=settled)
             state["changes"] = changes
             state["wait_result"] = "changed"
+            if record_telemetry:
+                record_wait_stats("changed", changes)
             return state, True
         if state.get("state") in TERMINAL_PR_STATES:
-            state["token"] = format_token(slug, number, effective_hashes, effective_merge, settled=settled)
+            state["token"] = format_token_for_subject(subject, effective_hashes, effective_merge, settled=settled)
             state["changes"] = []
             state["wait_result"] = "terminal"
+            if record_telemetry:
+                record_wait_stats("terminal", [])
             return state, False
         if state.get("observed_at") is not None and state.get("observed_at") == prev_observed_at:
-            # Cache hit due to subsecond mtime offset; wait 1s rather than spinning.
-            last_poll_mono = time.monotonic() - (WATCH_TTL - 1.0)
+            last_poll_mono = time.monotonic() - (poll_ttl - 1.0)
         prev_observed_at = state.get("observed_at")
 
     if last_error is not None and time.monotonic() - last_ok_mono > STALE_TIMEOUT_GRACE:
         raise last_error
-    state["token"] = format_token(slug, number, effective_hashes, effective_merge, settled=settled)
+    state["token"] = format_token_for_subject(subject, effective_hashes, effective_merge, settled=settled)
     state["changes"] = []
     state["wait_result"] = "timeout"
+    if record_telemetry:
+        record_wait_stats("timeout", [])
     return state, False
+
+
+def wait_for_change(slug, number, initial, timeout, *, settled=False, since_state=None):
+    """Wait silently for an actionable PR change or deadline, pacing polls with monotonic time."""
+    def fetch_once(*, fresh, timeout, cache_ttl):
+        """Fetch one PR observation during a wait loop."""
+        return observe(slug, number, fresh=fresh, timeout=timeout, cache_ttl=cache_ttl)
+    return wait_for_target(fetch_once, initial, timeout, settled=settled, since_state=since_state)
 
 
 def compact_state(state):
     """Project a normalized state into a smaller JSON payload without changing the cache query."""
+    if state.get("kind") == "commit":
+        return dict(state)
+    if state.get("kind") == "branch":
+        queue = state.get("merge_queue") or {}
+        compact_queue = {key: value for key, value in queue.items() if key != "entries"}
+        context = state.get("coordination") or {}
+        compact_claims = [
+            {"pr": rec["pr"], "owner": rec["owner"], "contact": rec["contact"], "intent": rec["intent"]}
+            for rec in (context.get("active_claims") or [])
+        ]
+        return dict(state, merge_queue=compact_queue, coordination=dict(context, active_claims=compact_claims))
     queue = state.get("merge_queue") or {}
     compact_queue = {key: value for key, value in queue.items() if key != "entries"}
     context = state.get("coordination") or {}
@@ -1348,22 +2163,28 @@ def compact_state(state):
     ]
     compact_context = dict(context, peers=compact_peers)
     result = dict(state, merge_queue=compact_queue, coordination=compact_context)
+    threads = result.get("review_threads")
+    if isinstance(threads, dict) and "unresolved_items" in threads:
+        trimmed = [{"id": item["id"], "path": item["path"], "line": item["line"], "outdated": item["outdated"]}
+                   for item in threads["unresolved_items"][:10]]
+        result["review_threads"] = dict(threads, unresolved_items=trimmed)
     return result
 
 
 def render(state):
-    """Render one concise human-readable status line for a normalized PR observation."""
+    """Render one concise human-readable status line for a PR, commit, or branch observation."""
     def short(value):
         """Return a 10-character SHA prefix or 'unknown'."""
         return value[:10] if value else "unknown"
 
-    age = max(0, int(time.time() - state["observed_at"])) if state["observed_at"] is not None else None
-    flags = " draft" if state["draft"] else ""
-    merged = f" merged={short(state['merge_commit'])}" if state.get("merge_commit") else ""
-    req = state.get("requirements") or {}
-    req_part = ""
-    if req.get("required_failed") or req.get("optional_failed"):
-        req_part = f" req_fail={req.get('required_failed', 0)} opt_fail={req.get('optional_failed', 0)}"
+    age = max(0, int(time.time() - state["observed_at"])) if state.get("observed_at") is not None else None
+    age_part = f"age={age}s" if age is not None else "age=unknown"
+    wait_part = ""
+    if "wait_result" in state:
+        if state["wait_result"] == "changed":
+            wait_part = " changed=" + ",".join(state.get("changes") or ["yes"])
+        else:
+            wait_part = f" wait={state['wait_result']}"
     failures = ""
     if state.get("check_failures"):
         labels = [
@@ -1373,7 +2194,38 @@ def render(state):
         failures = " failed=" + json.dumps(labels, ensure_ascii=True)
     elif state.get("failed_checks"):
         failures = " failed=" + json.dumps(state["failed_checks"], ensure_ascii=True)
+    checks_part = ",".join(f"{key}:{value}" for key, value in (state.get("checks") or {}).items() if value)
 
+    if state.get("kind") == "commit":
+        return (f"{state['repository']}@{short(state['commit'])} ci={state['ci']} "
+                f"checks={checks_part} {age_part}{failures}{wait_part}")
+
+    if state.get("kind") == "branch":
+        queue = state.get("merge_queue") or {}
+        q_part = ""
+        if queue.get("enabled"):
+            q_len = f"{queue['length']}+" if not queue.get("entries_complete", True) else str(queue["length"])
+            q_part = f" queue={q_len}"
+        context = state.get("coordination") or {}
+        coord_part = ""
+        if context.get("error_code"):
+            coord_part = " coordination=error"
+        else:
+            if context.get("landing"):
+                coord_part += " landing=" + json.dumps(context["landing"], ensure_ascii=True)
+            if context.get("landing_conflict"):
+                coord_part += " landing=conflicting-intents"
+            if context.get("dependency_cycles"):
+                coord_part += f" cycles={len(context['dependency_cycles'])}"
+        return (f"{state['repository']}@{state['branch']} tip={short(state['tip'])} ci={state['ci']} "
+                f"checks={checks_part} {age_part}{failures}{q_part}{coord_part}{wait_part}")
+
+    flags = " draft" if state["draft"] else ""
+    merged = f" merged={short(state['merge_commit'])}" if state.get("merge_commit") else ""
+    req = state.get("requirements") or {}
+    req_part = ""
+    if req.get("required_failed") or req.get("optional_failed"):
+        req_part = f" req_fail={req.get('required_failed', 0)} opt_fail={req.get('optional_failed', 0)}"
     threads = state.get("review_threads")
     threads_part = ""
     if isinstance(threads, dict) and (threads.get("unresolved") or not threads.get("complete", True)):
@@ -1381,16 +2233,19 @@ def render(state):
         threads_part = f" threads={threads.get('unresolved', 0)}{suffix}/{threads.get('total', 0)}"
 
     context = state.get("coordination") or {}
-    claim = context.get("claim")
-    owner = " owner=" + json.dumps(claim["owner"], ensure_ascii=True) if claim else " owner=unclaimed"
-    if claim:
-        if claim["expired"]:
-            status = "expired"
-        elif not all(claim[key] for key in ("head_matches", "target_matches", "target_tip_matches")):
-            status = f"{claim['intent']}(stale)"
-        else:
-            status = claim["intent"]
-        owner += " claim=" + status
+    if context.get("error_code"):
+        owner = " coordination=error"
+    else:
+        claim = context.get("claim")
+        owner = " owner=" + json.dumps(claim["owner"], ensure_ascii=True) if claim else " owner=unclaimed"
+        if claim:
+            if claim["expired"]:
+                status = "expired"
+            elif not all(claim[key] for key in ("head_matches", "target_matches", "target_tip_matches")):
+                status = f"{claim['intent']}(stale)"
+            else:
+                status = claim["intent"]
+            owner += " claim=" + status
 
     peers = " peers=" + json.dumps([record["pr"] for record in context.get("peers", [])]) if context.get("peers") else ""
     if context.get("landing_conflict"):
@@ -1415,19 +2270,11 @@ def render(state):
         if reason:
             peers += f" dequeued={reason}"
 
-    wait_part = ""
-    if "wait_result" in state:
-        if state["wait_result"] == "changed":
-            wait_part = " changed=" + ",".join(state.get("changes") or ["yes"])
-        else:
-            wait_part = f" wait={state['wait_result']}"
-
     return (f"{state['pr']} head={short(state['head'])} base={short(state['recorded_base'])} "
             f"tip={short(state['target_tip'])} target={state['target_branch']} "
             f"branch={state.get('head_branch') or 'unknown'} {state['state']}{flags}{merged} ci={state['ci']}{req_part} "
             f"review={state['review']}{threads_part} merge={state['merge_state']} "
-            f"checks={','.join(f'{key}:{value}' for key, value in state['checks'].items() if value)} "
-            f"age={str(age) + 's' if age is not None else 'unknown'}{failures}{owner}{peers}{wait_part}")
+            f"checks={checks_part} {age_part}{failures}{owner}{peers}{wait_part}")
 
 
 def main():
@@ -1437,18 +2284,30 @@ def main():
     parser.add_argument("number", type=int, nargs="?")
     parser.add_argument("-V", "--version", action="store_true",
                         help="Print the installed pr-state version and source checksum and exit")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--commit", metavar="SHA",
+                       help="Observe an exact commit's status check rollup instead of a pull request")
+    modes.add_argument("--branch", metavar="BRANCH",
+                       help="Observe a target branch tip, merge queue, and local claims instead of a pull request")
+    modes.add_argument("--claims", action="store_true",
+                       help="List local private coordination claims offline (optionally filtered by OWNER/REPO)")
+    modes.add_argument("--stats", action="store_true",
+                       help="Print local private observation and wait telemetry counters offline")
+    parser.add_argument("--include-expired", action="store_true",
+                        help="With --claims, include recently expired claims retained on disk")
+    parser.add_argument("--reset", action="store_true", help="With --stats, reset local telemetry counters")
     parser.add_argument("--wait", action="store_true",
-                        help="Wait silently for an actionable state change, sharing 5-second refreshes")
+                        help="Wait silently for an actionable state change, sharing refreshes")
     parser.add_argument("--timeout", type=float, default=None,
                         help="Maximum total seconds with --wait, including initial fetch (default: 50)")
     parser.add_argument("--since", metavar="TOKEN",
                         help="With --wait, compare against a previous observation token so changes between waits are never missed")
     parser.add_argument("--settled", action="store_true",
-                        help="With --wait, ignore in-flight CI transitions (NO_CHECKS/PENDING/QUEUED/RUNNING) until pass, fail, or other PR changes")
+                        help="With --wait, ignore in-flight CI transitions and back off polls to 15s while checks run")
     parser.add_argument("--fresh", action="store_true", help="Fetch now and replace the shared cached observation")
     parser.add_argument("--json", action="store_true", help="Print one normalized JSON object")
     parser.add_argument("--compact", action="store_true",
-                        help="With --json, omit verbose merge-queue entry lists and trim peer details")
+                        help="With --json, omit verbose merge-queue entry lists and trim peer/thread details")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--claim", metavar="OWNER", help="Create or replace your private ownership and intent record")
     actions.add_argument("--renew", metavar="OWNER",
@@ -1464,8 +2323,9 @@ def main():
     args = parser.parse_args()
 
     if args.version:
-        if any((args.repository is not None, args.number is not None, args.wait,
-                args.timeout is not None, args.since is not None, args.settled, args.fresh,
+        if any((args.repository is not None, args.number is not None, args.commit is not None,
+                args.branch is not None, args.claims, args.stats, args.include_expired, args.reset,
+                args.wait, args.timeout is not None, args.since is not None, args.settled, args.fresh,
                 args.compact, args.claim is not None, args.renew is not None,
                 args.release is not None, args.contact is not None, bool(args.after),
                 args.onto is not None, args.intent is not None, args.lease is not None)):
@@ -1479,18 +2339,138 @@ def main():
             print(f"pr-state {VERSION}{suffix}")
         return 0
 
+    os.umask(0o077)
+
+    if args.stats:
+        if any((args.repository is not None, args.number is not None, args.wait, args.timeout is not None,
+                args.since is not None, args.settled, args.fresh, args.compact, args.claim is not None,
+                args.renew is not None, args.release is not None, args.include_expired)):
+            parser.error("--stats can only be combined with --reset and --json")
+        try:
+            stats = read_stats(reset=args.reset)
+            if args.json:
+                print(json.dumps(stats, separators=(",", ":"), ensure_ascii=True))
+            else:
+                wr = stats.get("wait_results") or {}
+                print(f"reads={stats.get('ordinary_reads', 0)} commits={stats.get('commit_reads', 0)} "
+                      f"branches={stats.get('branch_reads', 0)} waits={stats.get('wait_calls', 0)} "
+                      f"(changed={wr.get('changed', 0)},timeout={wr.get('timeout', 0)},terminal={wr.get('terminal', 0)}) "
+                      f"cache_hits={stats.get('cache_hits', 0)} live_fetches={stats.get('live_fetches', 0)}")
+            return 0
+        except (StateError, OSError) as error:
+            message = str(error) if isinstance(error, StateError) else "Local cache is unavailable"
+            if args.json:
+                print(json.dumps({"state": "ERROR", "error": message, "error_code": "CACHE_UNAVAILABLE", "retryable": False}))
+            else:
+                print(f"pr-state ERROR: {message}", file=sys.stderr)
+            return 1
+
+    if args.claims:
+        if any((args.number is not None, args.wait, args.timeout is not None, args.since is not None,
+                args.settled, args.fresh, args.compact, args.claim is not None, args.renew is not None,
+                args.release is not None, args.reset)):
+            parser.error("--claims can only be combined with OWNER/REPO, --include-expired, and --json")
+        if args.repository is not None and not REPO_RE.fullmatch(args.repository):
+            parser.error("Expected OWNER/REPO")
+        try:
+            listing = list_claims(args.repository, include_expired=args.include_expired)
+            if args.json:
+                print(json.dumps(listing, separators=(",", ":"), ensure_ascii=True))
+            else:
+                if not listing["claims"]:
+                    print("no active claims")
+                for rec in listing["claims"]:
+                    status = "expired" if rec["expired"] else rec["intent"]
+                    print(f"{rec['pr']} target={rec['target_branch']} owner={json.dumps(rec['owner'])} "
+                          f"contact={json.dumps(rec['contact'])} claim={status}")
+                for err in listing["errors"]:
+                    print(f"ERROR {err['file']}: {err['error']}", file=sys.stderr)
+            return 0
+        except (StateError, OSError) as error:
+            message = str(error) if isinstance(error, StateError) else "Local cache is unavailable"
+            if args.json:
+                print(json.dumps({"state": "ERROR", "error": message, "error_code": "CACHE_UNAVAILABLE", "retryable": False}))
+            else:
+                print(f"pr-state ERROR: {message}", file=sys.stderr)
+            return 1
+
+    if args.include_expired or args.reset:
+        parser.error("--include-expired requires --claims and --reset requires --stats")
     if args.timeout is None:
         args.timeout = 50
-    if not args.repository or args.number is None or not REPO_RE.fullmatch(args.repository) or args.number <= 0:
-        parser.error("Expected OWNER/REPO and a positive PR number")
     if not 0 < args.timeout <= 3600:
         parser.error("--timeout must be greater than 0 and at most 3600 seconds")
-    if args.wait and (args.claim or args.release):
-        parser.error("Register or release a claim separately from --wait (use --renew with --wait)")
     if (args.since or args.settled) and not args.wait:
         parser.error("--since and --settled require --wait")
     if args.compact and not args.json:
         parser.error("--compact requires --json")
+
+    if args.commit is not None or args.branch is not None:
+        if not args.repository or not REPO_RE.fullmatch(args.repository) or args.number is not None:
+            parser.error("--commit and --branch expect OWNER/REPO without a PR number")
+        if any((args.claim is not None, args.renew is not None, args.release is not None,
+                args.contact is not None, bool(args.after), args.onto is not None,
+                args.intent is not None, args.lease is not None)):
+            parser.error("Claim options are only supported for pull requests")
+        if args.commit is not None and not COMMIT_RE.fullmatch(args.commit):
+            parser.error("--commit requires a 7-40 character hexadecimal commit SHA")
+        if args.branch is not None and (not BRANCH_RE.fullmatch(args.branch) or ".." in args.branch
+                                        or args.branch.startswith("/") or args.branch.endswith("/")):
+            parser.error("--branch requires a valid branch name")
+        slug = args.repository.lower()
+        target_label = f"{slug}@{args.commit.lower()}" if args.commit else f"{slug}@{args.branch}"
+        try:
+            subject = f"{slug}@commit:{args.commit.lower()}" if args.commit else f"{slug}@branch:{args.branch}"
+            since_state = None
+            if args.since:
+                parsed = parse_token_for_subject(args.since, subject, settled=args.settled)
+                since_state = "unknown_version" if parsed is None else parsed
+            deadline = time.monotonic() + args.timeout
+            init_timeout = min(45, args.timeout) if args.wait else 45
+            init_ttl = WATCH_TTL if args.wait else TTL
+            if args.commit is not None:
+                state = observe_commit(slug, args.commit, fresh=args.fresh, timeout=init_timeout, cache_ttl=init_ttl)
+                def fetch_once(*, fresh, timeout, cache_ttl):
+                    """Fetch one commit observation during a wait loop."""
+                    return observe_commit(slug, args.commit, fresh=fresh, timeout=timeout, cache_ttl=cache_ttl)
+            else:
+                state = observe_branch(slug, args.branch, fresh=args.fresh, timeout=init_timeout, cache_ttl=init_ttl)
+                def fetch_once(*, fresh, timeout, cache_ttl):
+                    """Fetch one branch observation during a wait loop."""
+                    return observe_branch(slug, args.branch, fresh=fresh, timeout=timeout, cache_ttl=cache_ttl)
+            if args.wait:
+                state, changed = wait_for_target(
+                    fetch_once, state, max(0, deadline - time.monotonic()),
+                    settled=args.settled, since_state=since_state,
+                )
+                state["changed"] = changed
+            if args.json:
+                payload = compact_state(state) if args.compact else state
+                print(json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+            else:
+                print(render(state))
+            return 0
+        except (StateError, OSError) as error:
+            if isinstance(error, StateError):
+                message, code, retryable, retry_after = str(error), error.code, error.retryable, error.retry_after
+            else:
+                message, code, retryable, retry_after = "Local cache is unavailable", "CACHE_UNAVAILABLE", False, None
+            update_stats(lambda s: s.setdefault("errors_by_code", {}).__setitem__(
+                code, s.get("errors_by_code", {}).get(code, 0) + 1))
+            if args.json:
+                err_payload = {"target": target_label, "state": "ERROR", "error": message,
+                               "error_code": code, "retryable": retryable}
+                if retry_after is not None:
+                    err_payload["retry_after"] = retry_after
+                print(json.dumps(err_payload))
+            else:
+                print(f"{target_label} ERROR [{code}]: {message}", file=sys.stderr)
+            return 1
+
+    if not args.repository or args.number is None or not REPO_RE.fullmatch(args.repository) or args.number <= 0:
+        parser.error("Expected OWNER/REPO and a positive PR number")
+    if args.wait and (args.claim or args.release):
+        parser.error("Register or release a claim separately from --wait (use --renew with --wait)")
     if not args.claim and any((args.contact, args.after, args.onto, args.intent)):
         parser.error("Coordination plan options require --claim")
     if args.lease is not None and not (args.claim or args.renew):
@@ -1508,7 +2488,6 @@ def main():
         if ref.lower() == f"{args.repository.lower()}#{args.number}":
             parser.error("A PR cannot depend on itself")
 
-    os.umask(0o077)
     slug = args.repository.lower()
     try:
         if args.release:
@@ -1551,8 +2530,11 @@ def main():
             if args.renew and state.get("state") == "OPEN" and time.monotonic() - wait_start >= 30:
                 try:
                     state["coordination"] = coordination(state, renew=args.renew, lease=args.lease, timeout=2)
-                except StateError:
-                    pass
+                except StateError as error:
+                    coord = dict(state.get("coordination") or {})
+                    coord["renewed"] = False
+                    coord["renew_error"] = str(error)
+                    state["coordination"] = coord
         if args.json:
             payload = compact_state(state) if args.compact else state
             print(json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
@@ -1564,6 +2546,8 @@ def main():
             message, code, retryable, retry_after = str(error), error.code, error.retryable, error.retry_after
         else:
             message, code, retryable, retry_after = "Local cache is unavailable", "CACHE_UNAVAILABLE", False, None
+        update_stats(lambda s: s.setdefault("errors_by_code", {}).__setitem__(
+            code, s.get("errors_by_code", {}).get(code, 0) + 1))
         if args.json:
             err_payload = {
                 "pr": f"{slug}#{args.number}", "state": "ERROR", "error": message,

@@ -1,5 +1,3 @@
-import copy
-import datetime as dt
 import email.utils
 import hashlib
 import importlib.util
@@ -44,6 +42,13 @@ def pull(data):
 
 
 class NormalizationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {"XDG_CACHE_HOME": self.tmp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(self.tmp.cleanup)
+
     def test_ci_states_and_behind_are_distinct(self):
         for status, conclusion, rollup, expected in [
             ("COMPLETED", "SUCCESS", "SUCCESS", "CHECKS_PASS"),
@@ -202,7 +207,26 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(result["review"], "UNKNOWN")
         self.assertIsNone(result["review_decision"])
         self.assertEqual(result["review_threads"], {
-            "total": 3, "unresolved": 2, "outdated_unresolved": 1, "complete": True})
+            "total": 3, "unresolved": 2, "outdated_unresolved": 1, "complete": True,
+            "unresolved_items": [
+                {"id": "idx:0", "path": None, "line": None, "outdated": False, "url": None},
+                {"id": "idx:1", "path": None, "line": None, "outdated": True, "url": None},
+            ]})
+        # Replacing an outdated unresolved thread with a current unresolved thread changes the fingerprint.
+        pull(data)["reviewThreads"]["nodes"] = [
+            {"id": "t-1", "isResolved": False, "isOutdated": True, "path": "a.py", "line": 10},
+        ]
+        old_thread_state = module.normalize(data, None, "example/api")
+        pull(data)["reviewThreads"]["nodes"] = [
+            {"id": "t-2", "isResolved": False, "isOutdated": False, "path": "b.py", "line": 20},
+        ]
+        new_thread_state = module.normalize(data, None, "example/api")
+        self.assertNotEqual(module.fingerprint(old_thread_state), module.fingerprint(new_thread_state))
+        pull(data)["reviewThreads"]["nodes"] = [
+            {"isResolved": False, "isOutdated": False},
+            {"isResolved": False, "isOutdated": True},
+            {"isResolved": True, "isOutdated": False},
+        ]
         rendered = module.render(result)
         self.assertIn("merged=" + "f" * 10, rendered)
         self.assertIn("threads=2/3", rendered)
@@ -406,11 +430,20 @@ class NormalizationTests(unittest.TestCase):
             self.assertTrue(did_change)
             self.assertEqual(state["ci"], "CHECKS_PASS")
         initial["observed_at"] = time.time()
-        with patch.object(module, "observe") as observe:
-            start = time.monotonic()
+        clock = [100.0]
+        sleeps = []
+        def fake_monotonic():
+            return clock[0]
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+        with patch.object(module.time, "monotonic", side_effect=fake_monotonic), \
+             patch.object(module.time, "sleep", side_effect=fake_sleep), \
+             patch.object(module, "observe") as observe:
             state, did_change = module.wait_for_change("example/api", 123, initial, 0.05)
             self.assertFalse(did_change)
-            self.assertLess(time.monotonic() - start, 0.2)
+            self.assertEqual(state["wait_result"], "timeout")
+            self.assertLessEqual(sum(sleeps), 0.0501)
             observe.assert_not_called()
 
 
@@ -782,6 +815,90 @@ os.execv({self.real_gh!r}, [{self.real_gh!r}, *args])
         self.assertEqual(self.server.requests, 0)
         state = self.call()
         self.assertEqual(state["tool_version"], module.VERSION)
+
+    def test_v030_sanitization_url_host_validation_commit_branch_claims_and_stats(self):
+        # Host/repo validation in parse_actions_ids blocks spoofed third-party URLs.
+        self.assertEqual(
+            module.parse_actions_ids("https://github.com/example/api/actions/runs/55/job/100", slug="example/api"),
+            (55, 100),
+        )
+        self.assertEqual(
+            module.parse_actions_ids("https://evil.example/example/api/actions/runs/55/job/100", slug="example/api"),
+            (None, None),
+        )
+        self.assertEqual(
+            module.parse_actions_ids("https://github.com/other/repo/actions/runs/55/job/100", slug="example/api"),
+            (None, None),
+        )
+        # Missing enabled mergeQueue marks entries_complete=False.
+        mq_missing = fixture()
+        pull(mq_missing).update(isMergeQueueEnabled=True, mergeQueue=None)
+        self.assertFalse(module.normalize(mq_missing, None, "example/api")["merge_queue"]["entries_complete"])
+        # Control characters and overly long descriptions/titles are sanitized and truncated.
+        self.assertEqual(module.sanitize_text("hello\x00\n  world\x1b[31m"), "hello world [31m")
+        self.assertLessEqual(len(module.sanitize_text("x" * 400)), module.MAX_TEXT_LEN)
+        # Commit observation via CLI --commit works through the shared cache.
+        commit_oid = "a" * 40
+        commit_payload = {"data": {"repository": {"object": {
+            "__typename": "Commit", "oid": commit_oid,
+            "url": f"https://github.com/example/api/commit/{commit_oid}",
+            "committedDate": "2026-12-24T12:00:00Z",
+            "statusCheckRollup": {"state": "SUCCESS", "contexts": {
+                "totalCount": 1, "pageInfo": {"hasNextPage": False},
+                "nodes": [{"__typename": "CheckRun", "id": "c-1", "name": "build", "title": "All green",
+                           "status": "COMPLETED", "conclusion": "SUCCESS",
+                           "detailsUrl": "https://github.com/example/api/actions/runs/7/job/8"}],
+            }},
+        }}}}
+        self.server.payload = commit_payload
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "pr_state.py"), "example/api", "--commit", commit_oid, "--json"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        parsed_commit = json.loads(res.stdout)
+        self.assertEqual(parsed_commit["kind"], "commit")
+        self.assertEqual(parsed_commit["ci"], "CHECKS_PASS")
+        # Branch observation via CLI --branch works and reports merge queue + coordination.
+        branch_payload = {"data": {"repository": {
+            "ref": {"name": "dev", "target": commit_payload["data"]["repository"]["object"]},
+            "mergeQueue": {"entries": {"totalCount": 1, "pageInfo": {"hasNextPage": False}, "nodes": [
+                {"position": 1, "state": "QUEUED", "pullRequest": {"number": 124}, "headCommit": None}
+            ]}},
+        }}}
+        self.server.payload = branch_payload
+        res_b = subprocess.run(
+            [sys.executable, str(ROOT / "pr_state.py"), "example/api", "--branch", "dev", "--json", "--compact"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res_b.returncode, 0, res_b.stderr or res_b.stdout)
+        parsed_branch = json.loads(res_b.stdout)
+        self.assertEqual(parsed_branch["kind"], "branch")
+        self.assertEqual(parsed_branch["tip"], commit_oid)
+        self.assertEqual(parsed_branch["merge_queue"]["length"], 1)
+        # Offline --stats reports recorded reads and --reset clears them.
+        stats_res = subprocess.run(
+            [sys.executable, str(ROOT / "pr_state.py"), "--stats", "--json"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(stats_res.returncode, 0, stats_res.stderr)
+        stats = json.loads(stats_res.stdout)
+        self.assertGreaterEqual(stats["commit_reads"], 1)
+        self.assertGreaterEqual(stats["branch_reads"], 1)
+        reset_res = subprocess.run(
+            [sys.executable, str(ROOT / "pr_state.py"), "--stats", "--reset", "--json"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(json.loads(reset_res.stdout)["commit_reads"], 0)
+        # Corrupt peer claim degrades cleanly in observe() instead of hiding GitHub state.
+        self.server.payload = fixture()
+        self.call("--claim", "worker-a", "--contact", "local:worker-a")
+        coord_dir = next((self.root / "cache" / "pr-state" / "coordination").iterdir())
+        (coord_dir / "999.json").write_text("{corrupt")
+        degraded = self.call()
+        self.assertEqual(degraded["ci"], "CHECKS_PASS")
+        self.assertEqual(degraded["coordination"]["error_code"], "COORDINATION_INVALID")
+        self.assertFalse(degraded["coordination"]["ahead_complete"])
 
 
 if __name__ == "__main__":

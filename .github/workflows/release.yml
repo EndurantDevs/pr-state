@@ -6,24 +6,30 @@ on:
       - 'v*.*.*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Verify and publish release
+  verify:
+    name: Verify tag, checksum, and tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - name: Verify tag matches VERSION and checksum
+      - name: Verify tagged commit is on main and matches VERSION and checksum
         env:
           TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$TARGET_SHA" FETCH_HEAD
           python - <<'PY'
           import hashlib, os, pathlib, re
           tag = os.environ["TAG_NAME"]
@@ -35,10 +41,31 @@ jobs:
           digest = hashlib.sha256(source).hexdigest()
           manifest = pathlib.Path("pr_state.py.sha256").read_text()
           assert manifest == f"{digest}  pr_state.py\n", "pr_state.py.sha256 does not match pr_state.py"
-          print(f"Verified {tag} ({digest[:12]})")
+          print(f"Verified {tag} on main ({digest[:12]})")
           PY
       - name: Run tests
         run: python -m unittest -v
+
+  publish:
+    name: Attest and publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            pr_state.py
+            pr_state.py.sha256
+            install.py
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
